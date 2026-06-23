@@ -1,0 +1,69 @@
+{
+  "algorithm": {
+    "flags": {
+      "downloading_mp": true,
+      "clean_dynamic_data_ancillary": true,
+      "regrid_with_map": false,
+      "crop_with_bounding_box": false,
+      "fill_with_preliminary_version": true
+    },
+    "ancillary": {
+      "domain": "marche",
+      "process_mp": null
+    },
+    "template": {
+      "folder_datetime_out": "%Y/%m",
+      "file_datetime_out": "%Y%m%d",
+      "data_daily_time": "%Y.%m.%d",
+      "data_monthly_time": "%Y.%m",
+      "data_daily_year": "%Y"
+    },
+    "general": {
+      "title": "CHIRPS - GPM Satellite Product",
+      "web-site": "",
+      "source": "Python library developed by CIMA Research Foundation",
+      "history": "1.0.0 [20211227]",
+      "project-info": "door",
+      "algorithm": "Downloading tool developed by CIMA Research Foundation"
+    }
+  },
+  "data": {
+    "static": {
+      "grid_raster": "/home/andrea/Projects/DPC_Marche/A1/gridded_marche/marche.dem.txt",
+      "bounding_box": {
+        "lon_right": 47,
+        "lon_left": 35,
+        "lat_bottom": -1,
+        "lat_top": 11
+      }
+    },
+    "dynamic": {
+      "__note__": "available time resolutions are: daily - monthly; spatial resolutions: p05 - p25",
+      "time": {
+        "time_observed_period": 120,
+        "time_observed_frequency": "D",
+        "product_resolution": "daily"
+      },
+      "product": {
+        "spatial_resolution": "p05"
+      },
+      "ancillary": {
+        "folder": "/home/andrea/Desktop/WorkingDir/CHIRPS/ancillary"
+      },
+      "outcome": {
+        "final": {
+          "folder": "/home/andrea/Desktop/WorkingDir/CHIRPS/outcome/final/{folder_datetime_out}",
+          "file_name": "{domain}_final_CHIRPS_{file_datetime_out}.tif"
+        },
+        "preliminar": {
+          "folder": "/home/andrea/Desktop/WorkingDir/CHIRPS/outcome/final/{folder_datetime_out}",
+          "file_name": "{domain}_preliminar_CHIRPS_{file_datetime_out}.tif"
+        }
+      }
+    },
+    "log": {
+      "filename": "door_downloader_CHIRPS.txt",
+      "folder": "/home/andrea/Desktop/WorkingDir/CHIRPS/"
+    }
+  }
+}

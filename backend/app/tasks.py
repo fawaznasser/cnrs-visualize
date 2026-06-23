@@ -1,20 +1,26 @@
-import hashlib
+﻿import hashlib
 import json
 import os
 from datetime import datetime, timedelta, timezone
 
+import numpy as np
 import psycopg
+import rasterio
+import rasterstats
 from psycopg.rows import dict_row
 from psycopg.types.json import Json
+from shapely.geometry import shape
 
 from app.celery_app import celery_app
 from app.redis_utils import get_redis, updates_channel
-from app.utils import build_cache_key
+from app.utils import build_cache_key, parse_time
+from app.raster_utils import ensure_local_copy, to_cog, data_dir, reproject_to_match
 
 
 DEFAULT_DATABASE_URL = "postgresql://climate:climate@localhost:5432/climate"
 CACHE_TTL_SECONDS = int(os.getenv("CACHE_TTL_SECONDS", "3600"))
 DERIVED_DATASET_ID = "99999999-9999-9999-9999-999999999999"
+DOWNLOAD_ON_INGEST = os.getenv("DOWNLOAD_ON_INGEST", "true").lower() in {"1", "true", "yes"}
 
 
 def _db_connect():
@@ -79,32 +85,6 @@ def _publish(event_type: str, payload: dict):
     message = {"type": event_type, "payload": payload, "timestamp": _now().isoformat()}
     redis_client = get_redis()
     redis_client.publish(updates_channel(), json.dumps(message))
-
-
-def _stable_value(seed: str) -> float:
-    digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()
-    return (int(digest[:8], 16) % 1000) / 10.0
-
-
-def _fetch_asset_times(conn, dataset_id: str, variable_key: str, time_range: dict | None):
-    params = {"dataset_id": dataset_id, "variable_key": variable_key}
-    where = ["dataset_id = %(dataset_id)s", "variable_key = %(variable_key)s", "time IS NOT NULL"]
-
-    if time_range:
-        start = time_range.get("start")
-        end = time_range.get("end")
-        if start:
-            where.append("time >= %(start)s")
-            params["start"] = start
-        if end:
-            where.append("time <= %(end)s")
-            params["end"] = end
-
-    query = "SELECT time FROM dataset_assets WHERE " + " AND ".join(where) + " ORDER BY time ASC"
-    with conn.cursor() as cur:
-        cur.execute(query, params)
-        rows = cur.fetchall()
-    return [row["time"] for row in rows]
 
 
 def _ensure_derived_dataset(conn):
@@ -200,6 +180,52 @@ def _update_dataset_time_bounds(conn, dataset_id: str, time_value):
         conn.commit()
 
 
+def _fetch_assets(conn, dataset_id: str, variable_key: str, time_range: dict | None):
+    params = {"dataset_id": dataset_id, "variable_key": variable_key}
+    where = ["dataset_id = %(dataset_id)s", "variable_key = %(variable_key)s"]
+
+    if time_range:
+        start = parse_time(time_range.get("start")) if time_range.get("start") else None
+        end = parse_time(time_range.get("end")) if time_range.get("end") else None
+        if start:
+            where.append("time >= %(start)s")
+            params["start"] = start
+        if end:
+            where.append("time <= %(end)s")
+            params["end"] = end
+
+    query = "SELECT id, time, uri FROM dataset_assets WHERE " + " AND ".join(where) + " ORDER BY time ASC"
+    with conn.cursor() as cur:
+        cur.execute(query, params)
+        return cur.fetchall()
+
+
+def _fetch_zones(conn, table: str, ids: list[str]):
+    if not ids:
+        return {}
+    with conn.cursor() as cur:
+        cur.execute(
+            f"SELECT id, ST_AsGeoJSON(geom) AS geom FROM {table} WHERE id = ANY(%(ids)s)",
+            {"ids": ids},
+        )
+        rows = cur.fetchall()
+    return {row["id"]: row["geom"] for row in rows}
+
+
+def _open_raster(uri: str):
+    path = ensure_local_copy(uri)
+    return rasterio.open(path)
+
+
+def _evaluate_expression(expression: str, input_arrays: dict[str, np.ndarray]):
+    try:
+        import numexpr as ne
+
+        return ne.evaluate(expression, local_dict=input_arrays)
+    except Exception:
+        return eval(expression, {"__builtins__": {}}, input_arrays)
+
+
 @celery_app.task(name="analytics.zonal")
 def compute_zonal_stats(payload: dict):
     cache_key = build_cache_key("zonal", payload)
@@ -211,20 +237,41 @@ def compute_zonal_stats(payload: dict):
     variable_key = payload.get("variable_key")
     zone_ids = payload.get("zone_ids") or []
     reducer = payload.get("reducer") or "mean"
+    if reducer not in {"mean", "sum", "min", "max", "median"}:
+        reducer = "mean"
     time_range = payload.get("time_range") or {}
 
     with _db_connect() as conn:
-        times = _fetch_asset_times(conn, dataset_id, variable_key, time_range)
+        assets = _fetch_assets(conn, dataset_id, variable_key, time_range)
+        zones = _fetch_zones(conn, payload.get("zone_layer"), zone_ids)
 
-    if not times:
-        times = [_now()]
+    if not assets:
+        return {"cache_key": cache_key, "cached": False, "result": {"series": [], "note": "No assets"}}
+
+    if not zones:
+        return {"cache_key": cache_key, "cached": False, "result": {"series": [], "note": "No zones"}}
+
+    features = {}
+    for zone_id, geom_json in zones.items():
+        geom = json.loads(geom_json)
+        features[zone_id] = shape(geom)
 
     series = []
     for zone_id in zone_ids:
+        if zone_id not in features:
+            continue
         values = []
-        for time_value in times:
-            seed = f"{zone_id}:{time_value.isoformat()}:{reducer}"
-            values.append({"time": time_value.isoformat(), "value": _stable_value(seed)})
+        for asset in assets:
+            with _open_raster(asset["uri"]) as src:
+                stats = rasterstats.zonal_stats(
+                    [features[zone_id]],
+                    src.read(1, masked=True),
+                    affine=src.transform,
+                    stats=[reducer],
+                    nodata=src.nodata,
+                )
+            value = stats[0].get(reducer)
+            values.append({"time": asset["time"].isoformat() if asset["time"] else None, "value": value})
         series.append({"zone_id": zone_id, "values": values})
 
     result = {
@@ -235,7 +282,6 @@ def compute_zonal_stats(payload: dict):
         "reducer": reducer,
         "time_range": time_range,
         "series": series,
-        "note": "Synthetic values until real raster analytics are wired in.",
     }
 
     _cache_set(cache_key, result)
@@ -257,17 +303,16 @@ def compute_point_timeseries(payload: dict):
     time_range = payload.get("time_range") or {}
 
     with _db_connect() as conn:
-        times = _fetch_asset_times(conn, dataset_id, variable_key, time_range)
-
-    if not times:
-        times = [_now()]
+        assets = _fetch_assets(conn, dataset_id, variable_key, time_range)
 
     series = []
     for idx, point in enumerate(points):
         values = []
-        for time_value in times:
-            seed = f"{point.get('lng')}:{point.get('lat')}:{time_value.isoformat()}:{reducer}"
-            values.append({"time": time_value.isoformat(), "value": _stable_value(seed)})
+        for asset in assets:
+            with _open_raster(asset["uri"]) as src:
+                for value in src.sample([(point.get("lng"), point.get("lat"))]):
+                    val = float(value[0]) if value is not None else None
+                    values.append({"time": asset["time"].isoformat() if asset["time"] else None, "value": val})
         series.append({"point_id": idx + 1, "point": point, "values": values})
 
     result = {
@@ -277,7 +322,6 @@ def compute_point_timeseries(payload: dict):
         "reducer": reducer,
         "time_range": time_range,
         "series": series,
-        "note": "Synthetic values until real raster analytics are wired in.",
     }
 
     _cache_set(cache_key, result)
@@ -296,20 +340,81 @@ def compute_raster_math(payload: dict):
     expression = payload.get("expression")
     inputs = payload.get("inputs") or []
 
+    if not inputs:
+        return {"cache_key": cache_key, "cached": False, "result": {"error": "No inputs"}}
+
     with _db_connect() as conn:
         _ensure_derived_dataset(conn)
         _ensure_variable(conn, DERIVED_DATASET_ID, output_name, output_name)
-        output_uri = f"derived://{output_name}/{_now().strftime('%Y%m%dT%H%M%SZ')}.tif"
-        asset_id = _insert_asset(conn, DERIVED_DATASET_ID, output_name, "raster_cog", output_uri, _now())
+
+    # Resolve input URIs
+    input_arrays = {}
+    reference = None
+    reference_profile = None
+
+    try:
+        for item in inputs:
+            label = item.get("label")
+            uri = item.get("uri")
+            if not uri:
+                with _db_connect() as conn:
+                    rows = _fetch_assets(
+                        conn,
+                        item.get("dataset_id"),
+                        item.get("variable_key"),
+                        {"start": item.get("time"), "end": item.get("time")},
+                    )
+                if not rows:
+                    continue
+                uri = rows[-1]["uri"]
+
+            path = ensure_local_copy(uri)
+            if reference is None:
+                reference = rasterio.open(path)
+                reference_profile = reference.profile
+                input_arrays[label] = reference.read(1)
+            else:
+                with rasterio.open(path) as src:
+                    aligned, profile = reproject_to_match(src, reference)
+                    input_arrays[label] = aligned
+    finally:
+        if reference is not None:
+            reference.close()
+
+    if not input_arrays or reference is None:
+        return {"cache_key": cache_key, "cached": False, "result": {"error": "Inputs missing"}}
+
+    result_array = _evaluate_expression(expression, input_arrays)
+
+    output_dir = data_dir() / "derived"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    output_path = output_dir / f"{output_name}-{_now().strftime('%Y%m%dT%H%M%SZ')}.tif"
+
+    profile = reference_profile.copy()
+    profile.update(dtype=result_array.dtype, count=1, compress="deflate")
+
+    with rasterio.open(output_path, "w", **profile) as dst:
+        dst.write(result_array, 1)
+
+    cog_path = to_cog(output_path, output_path.stem)
+
+    with _db_connect() as conn:
+        asset_id = _insert_asset(
+            conn,
+            DERIVED_DATASET_ID,
+            output_name,
+            "raster_cog",
+            f"file://{cog_path.as_posix()}",
+            _now(),
+        )
 
     result = {
         "dataset_id": DERIVED_DATASET_ID,
         "variable_key": output_name,
         "asset_id": asset_id,
-        "output_uri": output_uri,
+        "output_uri": f"file://{cog_path.as_posix()}",
         "expression": expression,
         "inputs": inputs,
-        "note": "Derived output registered; actual raster processing not wired yet.",
     }
 
     _cache_set(cache_key, result)
@@ -335,9 +440,21 @@ def ingest_dataset_asset(payload: dict):
         except ValueError:
             time_parsed = None
 
+    final_uri = uri
+
+    if asset_type == "raster_cog" and DOWNLOAD_ON_INGEST:
+        local_path = ensure_local_copy(uri)
+        cog_path = to_cog(local_path, local_path.stem)
+        final_uri = f"file://{cog_path.as_posix()}"
+
     with _db_connect() as conn:
-        asset_id = _insert_asset(conn, dataset_id, variable_key, asset_type, uri, time_parsed)
+        asset_id = _insert_asset(conn, dataset_id, variable_key, asset_type, final_uri, time_parsed)
         _update_dataset_time_bounds(conn, dataset_id, time_parsed)
 
     _publish("dataset_updated", {"dataset_id": dataset_id, "variable_key": variable_key})
-    return {"status": "ok", "asset_id": asset_id}
+    if time_parsed:
+        _publish(
+            "new_time_available",
+            {"dataset_id": dataset_id, "variable_key": variable_key, "time": time_parsed.isoformat()},
+        )
+    return {"status": "ok", "asset_id": asset_id, "uri": final_uri}

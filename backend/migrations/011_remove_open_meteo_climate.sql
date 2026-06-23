@@ -1,0 +1,10 @@
+DELETE FROM dataset_assets
+WHERE dataset_id = '77777777-7777-7777-7777-777777777777';
+
+DELETE FROM dataset_variables
+WHERE dataset_id = '77777777-7777-7777-7777-777777777777';
+
+DELETE FROM datasets
+WHERE id = '77777777-7777-7777-7777-777777777777';
+
+DROP TABLE IF EXISTS public.open_meteo_climate_precip_points;

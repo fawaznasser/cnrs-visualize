@@ -1,5 +1,3 @@
-version: "3.9"
-
 services:
   db:
     image: postgis/postgis:15-3.4
@@ -35,11 +33,41 @@ services:
       PGDATABASE: climate
     volumes:
       - ../backend/migrations:/migrations:ro
-    entrypoint: ["sh", "-c", "for f in /migrations/*.sql; do echo Running $$f; psql -v ON_ERROR_STOP=1 -f \"$$f\"; done"]
+    entrypoint:
+      - sh
+      - -c
+      - |
+        set -eu
+        psql -v ON_ERROR_STOP=1 -c "CREATE TABLE IF NOT EXISTS schema_migrations (filename text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now());"
+        APPLIED_COUNT=$$(psql -Atqc "SELECT COUNT(*) FROM schema_migrations;")
+        DATASETS_EXISTS=$$(psql -Atqc "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'datasets');")
+        if [ "$$APPLIED_COUNT" = "0" ] && [ "$$DATASETS_EXISTS" = "t" ]; then
+          echo "Seeding schema_migrations for existing database state"
+          for f in /migrations/*.sql; do
+            base=$$(basename "$$f")
+            psql -v ON_ERROR_STOP=1 -c "INSERT INTO schema_migrations (filename) VALUES ('$$base') ON CONFLICT (filename) DO NOTHING;"
+          done
+        else
+          for f in /migrations/*.sql; do
+            base=$$(basename "$$f")
+            already=$$(psql -Atqc "SELECT 1 FROM schema_migrations WHERE filename='$$base' LIMIT 1;")
+            if [ "$$already" = "1" ]; then
+              echo "Skipping $$base"
+              continue
+            fi
+            echo "Running $$base"
+            psql -v ON_ERROR_STOP=1 -f "$$f"
+            psql -v ON_ERROR_STOP=1 -c "INSERT INTO schema_migrations (filename) VALUES ('$$base');"
+          done
+        fi
     restart: "no"
 
   backend:
-    build: ../backend
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
+    env_file:
+      - ../backend/.env
     environment:
       DATABASE_URL: postgresql://climate:climate@db:5432/climate
       REDIS_URL: redis://redis:6379/0
@@ -47,6 +75,8 @@ services:
       JWT_SECRET: dev-secret
       CACHE_TTL_SECONDS: "3600"
       REDIS_UPDATES_CHANNEL: updates
+      DATA_DIR: /data
+      DOWNLOAD_ON_INGEST: "true"
     depends_on:
       db:
         condition: service_healthy
@@ -54,6 +84,8 @@ services:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
+    volumes:
+      - data_store:/data
     ports:
       - "8001:8000"
     healthcheck:
@@ -63,8 +95,12 @@ services:
       retries: 5
 
   worker:
-    build: ../backend
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
     command: ["celery", "-A", "app.worker.celery_app", "worker", "-l", "info"]
+    env_file:
+      - ../backend/.env
     environment:
       DATABASE_URL: postgresql://climate:climate@db:5432/climate
       REDIS_URL: redis://redis:6379/0
@@ -72,6 +108,8 @@ services:
       JWT_SECRET: dev-secret
       CACHE_TTL_SECONDS: "3600"
       REDIS_UPDATES_CHANNEL: updates
+      DATA_DIR: /data
+      DOWNLOAD_ON_INGEST: "true"
     depends_on:
       db:
         condition: service_healthy
@@ -79,12 +117,399 @@ services:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
+    volumes:
+      - data_store:/data
+
+  google_flood_refresher:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
+    command: ["sh", "-c", "while true; do python scripts/fetch_google_flood_status.py || true; sleep ${GOOGLE_FLOOD_REFRESH_SECONDS:-600}; done"]
+    env_file:
+      - ../backend/.env
+    environment:
+      GOOGLE_FLOOD_REGION_CODES: ${GOOGLE_FLOOD_REGION_CODES:-LB,SY,JO,PS,IL,IQ,IR,SA,AE,QA,KW,BH,OM,YE,TR,CY,EG}
+      DATABASE_URL: postgresql://climate:climate@db:5432/climate
+      DATA_DIR: /data
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    volumes:
+      - data_store:/data
+
+  door_chirps_refresher:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
+    command: ["sh", "-c", "while true; do python scripts/run_door_chirps.py || true; sleep ${DOOR_CHIRPS_REFRESH_SECONDS:-21600}; done"]
+    env_file:
+      - ../backend/.env
+    environment:
+      DATABASE_URL: postgresql://climate:climate@db:5432/climate
+      DATA_DIR: /data
+      DOOR_CHIRPS_DOMAIN: middle_east
+      DOOR_CHIRPS_LOOKBACK_DAYS: "14"
+      DOOR_CHIRPS_SPATIAL_RESOLUTION: p05
+      DOOR_CHIRPS_LON_LEFT: "25.0"
+      DOOR_CHIRPS_LON_RIGHT: "65.0"
+      DOOR_CHIRPS_LAT_BOTTOM: "10.0"
+      DOOR_CHIRPS_LAT_TOP: "43.0"
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    volumes:
+      - data_store:/data
+
+  door_imerg_refresher:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
+    command: ["sh", "-c", "while true; do python scripts/run_door_imerg.py || true; sleep ${DOOR_IMERG_REFRESH_SECONDS:-7200}; done"]
+    env_file:
+      - ../backend/.env
+    environment:
+      DATABASE_URL: postgresql://climate:climate@db:5432/climate
+      DATA_DIR: /data
+      DOOR_IMERG_DOMAIN: lebanon
+      DOOR_IMERG_LON_LEFT: "35.0"
+      DOOR_IMERG_LON_RIGHT: "36.7"
+      DOOR_IMERG_LAT_BOTTOM: "33.0"
+      DOOR_IMERG_LAT_TOP: "34.8"
+      DOOR_IMERG_LOOKBACK_HOURS: "48"
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    volumes:
+      - data_store:/data
+
+  door_smap_refresher:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
+    command: ["sh", "-c", "while true; do python scripts/run_door_smap.py || true; sleep ${DOOR_SMAP_REFRESH_SECONDS:-21600}; done"]
+    env_file:
+      - ../backend/.env
+    environment:
+      DATABASE_URL: postgresql://climate:climate@db:5432/climate
+      DATA_DIR: /data
+      DOOR_SMAP_DOMAIN: middle_east
+      DOOR_SMAP_LON_LEFT: "25.0"
+      DOOR_SMAP_LON_RIGHT: "65.0"
+      DOOR_SMAP_LAT_BOTTOM: "10.0"
+      DOOR_SMAP_LAT_TOP: "43.0"
+      DOOR_SMAP_REFERENCE_RESOLUTION: "0.05"
+      DOOR_SMAP_OBSERVED_PERIOD: "8"
+      DOOR_SMAP_OBSERVED_FREQUENCY: "3H"
+      DOOR_SMAP_RUN_PERIOD: "2"
+      DOOR_SMAP_RUN_FREQUENCY: "D"
+      DOOR_SMAP_TIME_ROUNDING: "3H"
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    volumes:
+      - data_store:/data
+
+  door_era5_refresher:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
+    command: ["sh", "-c", "while true; do python scripts/run_door_era5.py || true; sleep ${DOOR_ERA5_REFRESH_SECONDS:-21600}; done"]
+    env_file:
+      - ../backend/.env
+    environment:
+      DATABASE_URL: postgresql://climate:climate@db:5432/climate
+      DATA_DIR: /data
+      DOOR_ERA5_DOMAIN: middle_east
+      DOOR_ERA5_LON_LEFT: "25.0"
+      DOOR_ERA5_LON_RIGHT: "65.0"
+      DOOR_ERA5_LAT_BOTTOM: "10.0"
+      DOOR_ERA5_LAT_TOP: "43.0"
+      DOOR_ERA5_LOOKBACK_DAYS: "7"
+      ERA5_CDS_URL: https://cds.climate.copernicus.eu/api
+      ERA5_CDS_KEY: ffcc5e48-c172-46de-a353-762cd6fda5df
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    volumes:
+      - data_store:/data
+
+  door_ecmwf_open_refresher:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
+    command: ["sh", "-c", "while true; do python scripts/run_door_ecmwf_open.py || true; sleep ${DOOR_ECMWF_REFRESH_SECONDS:-21600}; done"]
+    env_file:
+      - ../backend/.env
+    environment:
+      DATABASE_URL: postgresql://climate:climate@db:5432/climate
+      DATA_DIR: /data
+      DOOR_ECMWF_DOMAIN: middle_east
+      DOOR_ECMWF_LON_LEFT: "25.0"
+      DOOR_ECMWF_LON_RIGHT: "65.0"
+      DOOR_ECMWF_LAT_BOTTOM: "10.0"
+      DOOR_ECMWF_LAT_TOP: "43.0"
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    volumes:
+      - data_store:/data
+
+  door_gfs_refresher:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
+    command: ["sh", "-c", "while true; do python scripts/run_door_gfs.py || true; sleep ${DOOR_GFS_REFRESH_SECONDS:-21600}; done"]
+    env_file:
+      - ../backend/.env
+    environment:
+      DATABASE_URL: postgresql://climate:climate@db:5432/climate
+      DATA_DIR: /data
+      DOOR_GFS_DOMAIN: middle_east
+      DOOR_GFS_LON_LEFT: "25.0"
+      DOOR_GFS_LON_RIGHT: "65.0"
+      DOOR_GFS_LAT_BOTTOM: "10.0"
+      DOOR_GFS_LAT_TOP: "43.0"
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    volumes:
+      - data_store:/data
+
+  door_gefs_refresher:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
+    command: ["sh", "-c", "while true; do python scripts/run_door_gefs.py || true; sleep ${DOOR_GEFS_REFRESH_SECONDS:-21600}; done"]
+    env_file:
+      - ../backend/.env
+    environment:
+      DATABASE_URL: postgresql://climate:climate@db:5432/climate
+      DATA_DIR: /data
+      DOOR_GEFS_DOMAIN: middle_east
+      DOOR_GEFS_LON_LEFT: "25.0"
+      DOOR_GEFS_LON_RIGHT: "65.0"
+      DOOR_GEFS_LAT_BOTTOM: "10.0"
+      DOOR_GEFS_LAT_TOP: "43.0"
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    volumes:
+      - data_store:/data
+
+  door_gdps_refresher:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
+    command: ["sh", "-c", "while true; do python scripts/run_door_gdps.py || true; sleep ${DOOR_GDPS_REFRESH_SECONDS:-21600}; done"]
+    env_file:
+      - ../backend/.env
+    environment:
+      DATABASE_URL: postgresql://climate:climate@db:5432/climate
+      DATA_DIR: /data
+      DOOR_GDPS_DOMAIN: middle_east
+      DOOR_GDPS_LON_LEFT: "25.0"
+      DOOR_GDPS_LON_RIGHT: "65.0"
+      DOOR_GDPS_LAT_BOTTOM: "10.0"
+      DOOR_GDPS_LAT_TOP: "43.0"
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    volumes:
+      - data_store:/data
+
+  door_icon_refresher:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
+    command: ["sh", "-c", "while true; do python scripts/run_door_icon.py || true; sleep ${DOOR_ICON_REFRESH_SECONDS:-21600}; done"]
+    env_file:
+      - ../backend/.env
+    environment:
+      DATABASE_URL: postgresql://climate:climate@db:5432/climate
+      DATA_DIR: /data
+      DOOR_ICON_DOMAIN: middle_east
+      DOOR_ICON_LON_LEFT: "25.0"
+      DOOR_ICON_LON_RIGHT: "65.0"
+      DOOR_ICON_LAT_BOTTOM: "10.0"
+      DOOR_ICON_LAT_TOP: "43.0"
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    volumes:
+      - data_store:/data
+
+  door_gsmap_refresher:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
+    command: ["sh", "-c", "while true; do python scripts/run_door_gsmap.py || true; sleep ${DOOR_GSMAP_REFRESH_SECONDS:-21600}; done"]
+    env_file:
+      - ../backend/.env
+    environment:
+      DATABASE_URL: postgresql://climate:climate@db:5432/climate
+      DATA_DIR: /data
+      DOOR_GSMAP_DOMAIN: middle_east
+      DOOR_GSMAP_LON_LEFT: "25.0"
+      DOOR_GSMAP_LON_RIGHT: "65.0"
+      DOOR_GSMAP_LAT_BOTTOM: "10.0"
+      DOOR_GSMAP_LAT_TOP: "43.0"
+      DOOR_GSMAP_LOOKBACK_HOURS: "48"
+      DOOR_GSMAP_FTP_USER: rainmap
+      DOOR_GSMAP_FTP_PASS: Niskur+1404
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    volumes:
+      - data_store:/data
+
+  door_persiann_refresher:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
+    command: ["sh", "-c", "while true; do python scripts/run_door_persiann.py || true; sleep ${DOOR_PERSIANN_REFRESH_SECONDS:-21600}; done"]
+    env_file:
+      - ../backend/.env
+    environment:
+      DATABASE_URL: postgresql://climate:climate@db:5432/climate
+      DATA_DIR: /data
+      DOOR_PERSIANN_LON_LEFT: "25.0"
+      DOOR_PERSIANN_LON_RIGHT: "65.0"
+      DOOR_PERSIANN_LAT_BOTTOM: "10.0"
+      DOOR_PERSIANN_LAT_TOP: "43.0"
+      DOOR_PERSIANN_LOOKBACK_HOURS: "48"
+      DOOR_PERSIANN_LAG_HOURS: "6"
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    volumes:
+      - data_store:/data
+
+  door_scampr_refresher:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
+    command: ["sh", "-c", "while true; do python scripts/run_door_scampr.py || true; sleep ${DOOR_SCAMPR_REFRESH_SECONDS:-21600}; done"]
+    env_file:
+      - ../backend/.env
+    environment:
+      DATABASE_URL: postgresql://climate:climate@db:5432/climate
+      DATA_DIR: /data
+      DOOR_SCAMPR_DOMAIN: middle_east
+      DOOR_SCAMPR_LON_LEFT: "25.0"
+      DOOR_SCAMPR_LON_RIGHT: "65.0"
+      DOOR_SCAMPR_LAT_BOTTOM: "10.0"
+      DOOR_SCAMPR_LAT_TOP: "43.0"
+      DOOR_SCAMPR_LOOKBACK_HOURS: "24"
+      DOOR_SCAMPR_LAG_HOURS: "2"
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    volumes:
+      - data_store:/data
+
+  door_acmad_refresher:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
+    command: ["sh", "-c", "while true; do python scripts/run_door_acmad.py || true; sleep ${DOOR_ACMAD_REFRESH_SECONDS:-86400}; done"]
+    env_file:
+      - ../backend/.env
+    environment:
+      DATABASE_URL: postgresql://climate:climate@db:5432/climate
+      DATA_DIR: /data
+      DOOR_ACMAD_LON_LEFT: "-18.0"
+      DOOR_ACMAD_LON_RIGHT: "66.0"
+      DOOR_ACMAD_LAT_BOTTOM: "-35.0"
+      DOOR_ACMAD_LAT_TOP: "40.0"
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    volumes:
+      - data_store:/data
+
+  door_modis_refresher:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
+    command: ["sh", "-c", "while true; do python scripts/run_door_modis.py || true; sleep ${DOOR_MODIS_REFRESH_SECONDS:-43200}; done"]
+    env_file:
+      - ../backend/.env
+    environment:
+      DATABASE_URL: postgresql://climate:climate@db:5432/climate
+      DATA_DIR: /data
+      DOOR_MODIS_LON_LEFT: "25.0"
+      DOOR_MODIS_LON_RIGHT: "65.0"
+      DOOR_MODIS_LAT_BOTTOM: "10.0"
+      DOOR_MODIS_LAT_TOP: "43.0"
+      DOOR_MODIS_RESOLUTION: "0.02"
+      DOOR_MODIS_LOOKBACK_DAYS: "4"
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    volumes:
+      - data_store:/data
+
+  door_viirs_refresher:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
+    command: ["sh", "-c", "while true; do python scripts/run_door_viirs.py || true; sleep ${DOOR_VIIRS_REFRESH_SECONDS:-86400}; done"]
+    env_file:
+      - ../backend/.env
+    environment:
+      DATABASE_URL: postgresql://climate:climate@db:5432/climate
+      DATA_DIR: /data
+      DOOR_VIIRS_LON_LEFT: "25.0"
+      DOOR_VIIRS_LON_RIGHT: "65.0"
+      DOOR_VIIRS_LAT_BOTTOM: "10.0"
+      DOOR_VIIRS_LAT_TOP: "43.0"
+      DOOR_VIIRS_RESOLUTION: "0.02"
+      DOOR_VIIRS_LOOKBACK_ASSETS: "1"
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    volumes:
+      - data_store:/data
 
   titiler:
     image: ghcr.io/developmentseed/titiler:latest
     command: ["uvicorn", "titiler.application.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
     ports:
       - "8081:8000"
+    volumes:
+      - data_store:/data:ro
 
   pg_tileserv:
     image: pramsey/pg_tileserv:latest
@@ -98,11 +523,12 @@ services:
 
   frontend:
     build: ../frontend
+    env_file:
+      - ../.env
     environment:
-      NEXT_PUBLIC_API_BASE_URL: http://localhost:8080/api
-      NEXT_PUBLIC_TITILER_BASE_URL: http://localhost:8080/titiler
-      NEXT_PUBLIC_TILESERVER_BASE_URL: http://localhost:8080/tiles
-      NEXT_PUBLIC_WS_URL: ws://localhost:8080/ws/updates
+      NEXT_PUBLIC_API_BASE_URL: /api
+      NEXT_PUBLIC_TITILER_BASE_URL: /titiler
+      NEXT_PUBLIC_TILESERVER_BASE_URL: /tiles
     ports:
       - "3000:3000"
     healthcheck:
@@ -123,7 +549,7 @@ services:
       pg_tileserv:
         condition: service_started
     ports:
-      - "8080:80"
+      - "${PUBLIC_HTTP_PORT:-8090}:80"
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
       - nginx_cache:/var/cache/nginx
@@ -131,3 +557,4 @@ services:
 volumes:
   postgres_data:
   nginx_cache:
+  data_store:

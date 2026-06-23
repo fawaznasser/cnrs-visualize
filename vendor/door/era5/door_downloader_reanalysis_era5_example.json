@@ -1,0 +1,45 @@
+{
+  "algorithm": {
+    "flags": {
+      "downloading_mp": true,
+      "cleaning_dynamic_data_ancillary": true
+    },
+    "ancillary": {
+      "process_mp": 5
+    },
+    "general": {
+      "title": "Reanalysis ERA5 - Copernicus",
+      "web-site": "",
+      "source": "Python library developed by CIMA Research Foundation",
+      "history": "1.0.0 [20211203]",
+      "project-info": "door",
+      "algorithm": "Downloading tool developed by CIMA Research Foundation"
+    }
+  },
+  "data": {
+    "static": {
+      "bounding_box": {
+        "lon_right": 53,
+        "lon_left": 21,
+        "lat_bottom": -11,
+        "lat_top": 24
+      }
+    },
+    "dynamic": {
+      "time": {
+        "time_observed_period": 30,
+        "time_observed_frequency": "D"
+      },
+      "ancillary": {
+        "folder": "/home/andrea/Desktop/ERA5_test2/ancillary"
+      },
+      "outcome": {
+        "folder": "/home/andrea/Desktop/ERA5_test2/outcome"
+      }
+    },
+    "log": {
+      "filename": "door_downloader_era5.txt",
+      "folder": "/home/andrea/Desktop/ERA5_test2/"
+    }
+  }
+}

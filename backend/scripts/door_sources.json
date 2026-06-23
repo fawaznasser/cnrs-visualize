@@ -1,0 +1,107 @@
+[
+  {
+    "name": "CHIRPS Daily Precipitation",
+    "provider": "DOOR / CHIRPS",
+    "category": "observed",
+    "variable_key": "precip",
+    "notes": "Supported by c-hydro/door; ingest real outputs before surfacing on the dashboard."
+  },
+  {
+    "name": "GFS Forecast Precipitation",
+    "provider": "DOOR / NOAA GFS",
+    "category": "forecast",
+    "variable_key": "precip",
+    "notes": "Supported by c-hydro/door; ingest real outputs before surfacing on the dashboard."
+  },
+  {
+    "name": "GEFS Forecast Precipitation",
+    "provider": "DOOR / NOAA GEFS",
+    "category": "forecast",
+    "variable_key": "precip",
+    "notes": "Supported by c-hydro/door; ingest real outputs before surfacing on the dashboard."
+  },
+  {
+    "name": "ERA5 Reanalysis Precipitation",
+    "provider": "DOOR / ECMWF ERA5",
+    "category": "reanalysis",
+    "variable_key": "precip",
+    "notes": "Supported by c-hydro/door; ingest real outputs before surfacing on the dashboard."
+  },
+  {
+    "name": "IMERG Half-Hourly Precipitation",
+    "provider": "DOOR / NASA IMERG",
+    "category": "observed",
+    "variable_key": "precip",
+    "notes": "Supported by c-hydro/door; ingest real outputs before surfacing on the dashboard."
+  },
+  {
+    "name": "GSMaP Precipitation",
+    "provider": "DOOR / JAXA GSMaP",
+    "category": "observed",
+    "variable_key": "precip",
+    "notes": "Supported by c-hydro/door; ingest real outputs before surfacing on the dashboard."
+  },
+  {
+    "name": "PERSIANN PDIRNow Hourly Precipitation",
+    "provider": "UCI-CHRS PDIRNow",
+    "category": "observed",
+    "variable_key": "precip",
+    "notes": "Direct hourly PDIRNow precipitation from the public CHRS source."
+  },
+  {
+    "name": "SCaMPR Precipitation",
+    "provider": "DOOR / NOAA SCaMPR",
+    "category": "observed",
+    "variable_key": "precip",
+    "notes": "Supported by c-hydro/door; ingest real outputs before surfacing on the dashboard."
+  },
+  {
+    "name": "ECMWF Open Forecast",
+    "provider": "DOOR / ECMWF OpenData",
+    "category": "forecast",
+    "variable_key": "precip",
+    "notes": "Supported by c-hydro/door; ingest real outputs before surfacing on the dashboard."
+  },
+  {
+    "name": "GDPS Forecast",
+    "provider": "DOOR / CMC GDPS",
+    "category": "forecast",
+    "variable_key": "precip",
+    "notes": "Supported by c-hydro/door; ingest real outputs before surfacing on the dashboard."
+  },
+  {
+    "name": "ICON Forecast",
+    "provider": "DOOR / DWD ICON",
+    "category": "forecast",
+    "variable_key": "precip",
+    "notes": "Supported by c-hydro/door; ingest real outputs before surfacing on the dashboard."
+  },
+  {
+    "name": "HSAF Products",
+    "provider": "DOOR / EUMETSAT HSAF",
+    "category": "observed",
+    "variable_key": "index",
+    "notes": "Supported by c-hydro/door; HSAF includes several products with multiple variables and resolutions."
+  },
+  {
+    "name": "MODIS Snow",
+    "provider": "DOOR / NASA MODIS",
+    "category": "observed",
+    "variable_key": "snow",
+    "notes": "Supported by c-hydro/door; MODIS includes several products with multiple variables and resolutions."
+  },
+  {
+    "name": "VIIRS FAPAR",
+    "provider": "DOOR / NASA VIIRS",
+    "category": "observed",
+    "variable_key": "fapar",
+    "notes": "Supported by c-hydro/door; VIIRS provides FAPAR on an 8-day cadence."
+  },
+  {
+    "name": "ACMAD CDI",
+    "provider": "DOOR / ACMAD",
+    "category": "observed",
+    "variable_key": "cdi",
+    "notes": "Supported by c-hydro/door ACMAD module; ingest real outputs before surfacing on the dashboard."
+  }
+]

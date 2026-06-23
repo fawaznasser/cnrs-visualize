@@ -1,7 +1,8 @@
-from fastapi import APIRouter, Depends
+﻿from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from app.auth import require_role
+from app.routers.identify import SAFE_IDENTIFIER
 from app.tasks import compute_point_timeseries, compute_raster_math, compute_zonal_stats
 
 router = APIRouter(prefix="/analytics", tags=["analytics"])
@@ -32,6 +33,8 @@ class RasterMathRequest(BaseModel):
 
 @router.post("/zonal")
 def submit_zonal(payload: ZonalRequest, user=Depends(require_role(["analyst", "admin"]))):
+    if not SAFE_IDENTIFIER.match(payload.zone_layer):
+        raise HTTPException(status_code=400, detail="Invalid zone layer")
     job = compute_zonal_stats.delay(payload.model_dump())
     return {"job_id": job.id}
 

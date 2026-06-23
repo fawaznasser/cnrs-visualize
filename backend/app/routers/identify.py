@@ -1,4 +1,4 @@
-import re
+﻿import re
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
@@ -6,10 +6,23 @@ from psycopg import sql
 
 from app import db
 from app.db import get_conn
+from app.raster_utils import ensure_local_copy
+import rasterio
 
 router = APIRouter(prefix="/identify", tags=["identify"])
 
 SAFE_IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def parse_table_identifier(name: str) -> list[str]:
+    parts = [part.strip() for part in name.split(".") if part.strip()]
+    if not parts:
+        raise HTTPException(status_code=400, detail="Invalid layer name")
+    if len(parts) > 3:
+        raise HTTPException(status_code=400, detail="Invalid layer name")
+    if not all(SAFE_IDENTIFIER.match(part) for part in parts):
+        raise HTTPException(status_code=400, detail="Invalid layer name")
+    return parts
 
 
 class IdentifyVectorRequest(BaseModel):
@@ -20,12 +33,19 @@ class IdentifyVectorRequest(BaseModel):
     filters: dict | None = None
 
 
+class IdentifyRasterRequest(BaseModel):
+    dataset_id: str
+    variable_key: str
+    time: str | None = None
+    lng: float
+    lat: float
+    uri: str | None = None
+
+
 @router.post("/vector")
 def identify_vector(payload: IdentifyVectorRequest):
     table_name = payload.layer
-
-    if not SAFE_IDENTIFIER.match(table_name):
-        raise HTTPException(status_code=400, detail="Invalid layer name")
+    table_parts = parse_table_identifier(table_name)
 
     asset = db.fetch_one(
         """
@@ -61,7 +81,7 @@ def identify_vector(payload: IdentifyVectorRequest):
         "SELECT to_jsonb(t) - 'geom' AS properties, ST_AsGeoJSON(geom) AS geometry "
         "FROM {table} t WHERE {where} LIMIT 10"
     ).format(
-        table=sql.Identifier(table_name),
+        table=sql.SQL(".").join(sql.Identifier(part) for part in table_parts),
         where=sql.SQL(" AND ").join(where_clauses),
     )
 
@@ -78,3 +98,34 @@ def identify_vector(payload: IdentifyVectorRequest):
         })
 
     return {"features": features}
+
+
+@router.post("/raster")
+def identify_raster(payload: IdentifyRasterRequest):
+    if payload.uri:
+        path = ensure_local_copy(payload.uri)
+    else:
+        asset = db.fetch_one(
+            """
+            SELECT uri FROM dataset_assets
+            WHERE dataset_id = %(dataset_id)s AND variable_key = %(variable_key)s
+            AND (%(time)s::timestamptz IS NULL OR time = %(time)s::timestamptz)
+            ORDER BY time DESC NULLS LAST
+            LIMIT 1
+            """,
+            {
+                "dataset_id": payload.dataset_id,
+                "variable_key": payload.variable_key,
+                "time": payload.time,
+            },
+        )
+        if not asset:
+            raise HTTPException(status_code=404, detail="Raster asset not found")
+        path = ensure_local_copy(asset["uri"])
+
+    with rasterio.open(path) as src:
+        for value in src.sample([(payload.lng, payload.lat)]):
+            val = float(value[0]) if value is not None else None
+            return {"value": val}
+
+    return {"value": None}
