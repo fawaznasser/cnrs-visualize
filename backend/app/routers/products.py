@@ -3,6 +3,7 @@ from fastapi import APIRouter, HTTPException
 from app.product_registry import (
     ARCHITECTURE_BLUEPRINT,
     get_product_definition,
+    get_stack_summary,
     list_product_definitions,
 )
 
@@ -14,8 +15,14 @@ router = APIRouter(tags=["products"])
 def list_products():
     return {
         "products": list_product_definitions(),
+        "stack_summary": get_stack_summary(),
         "architecture": ARCHITECTURE_BLUEPRINT,
     }
+
+
+@router.get("/products/stack/summary")
+def get_product_stack_summary():
+    return get_stack_summary()
 
 
 @router.get("/products/{product_key}")

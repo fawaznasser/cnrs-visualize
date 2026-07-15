@@ -1,4 +1,5 @@
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -6,6 +7,7 @@ from app import db
 
 
 REGISTRY_PATH = Path(__file__).resolve().parents[1] / "scripts" / "door_sources.json"
+DATA_STACK_PATH = Path(__file__).resolve().parents[1] / "scripts" / "dewetra_data_stack.json"
 
 
 SOURCE_DEFAULTS: dict[str, dict[str, Any]] = {
@@ -16,7 +18,6 @@ SOURCE_DEFAULTS: dict[str, dict[str, Any]] = {
         "generation_mode": "scheduled",
         "update_cadence": "daily, with publication lag",
         "retention_policy": "keep source archive and latest cataloged assets",
-        "default_render_mode": "surface",
         "processing_chain": ["door_chirps_refresher", "COG conversion", "TiTiler", "dashboard"],
     },
     "GFS Forecast Precipitation": {
@@ -26,7 +27,6 @@ SOURCE_DEFAULTS: dict[str, dict[str, Any]] = {
         "generation_mode": "scheduled",
         "update_cadence": "every 6 h",
         "retention_policy": "rolling forecast archive",
-        "default_render_mode": "surface",
         "processing_chain": ["door_gfs_refresher", "COG conversion", "TiTiler", "dashboard"],
     },
     "GEFS Forecast Precipitation": {
@@ -36,7 +36,6 @@ SOURCE_DEFAULTS: dict[str, dict[str, Any]] = {
         "generation_mode": "scheduled",
         "update_cadence": "every 6 h",
         "retention_policy": "rolling ensemble forecast archive",
-        "default_render_mode": "surface",
         "processing_chain": ["door_gefs_refresher", "COG conversion", "TiTiler", "dashboard"],
     },
     "ERA5 Reanalysis Precipitation": {
@@ -46,7 +45,6 @@ SOURCE_DEFAULTS: dict[str, dict[str, Any]] = {
         "generation_mode": "scheduled",
         "update_cadence": "hourly, with reanalysis lag",
         "retention_policy": "keep reanalysis slices",
-        "default_render_mode": "surface",
         "processing_chain": ["door_era5_refresher", "COG conversion", "TiTiler", "dashboard"],
     },
     "IMERG Half-Hourly Precipitation": {
@@ -56,7 +54,6 @@ SOURCE_DEFAULTS: dict[str, dict[str, Any]] = {
         "generation_mode": "scheduled",
         "update_cadence": "30 min, near real-time",
         "retention_policy": "rolling recent archive",
-        "default_render_mode": "surface",
         "processing_chain": ["door_imerg_refresher", "COG conversion", "TiTiler", "dashboard"],
     },
     "GSMaP Precipitation": {
@@ -66,7 +63,6 @@ SOURCE_DEFAULTS: dict[str, dict[str, Any]] = {
         "generation_mode": "scheduled",
         "update_cadence": "hourly, near real-time",
         "retention_policy": "rolling recent archive",
-        "default_render_mode": "surface",
         "processing_chain": ["door_gsmap_refresher", "COG conversion", "TiTiler", "dashboard"],
     },
     "PERSIANN PDIRNow Hourly Precipitation": {
@@ -76,7 +72,6 @@ SOURCE_DEFAULTS: dict[str, dict[str, Any]] = {
         "generation_mode": "scheduled",
         "update_cadence": "hourly, near real-time",
         "retention_policy": "rolling recent archive",
-        "default_render_mode": "surface",
         "processing_chain": ["door_persiann_refresher", "COG conversion", "TiTiler", "dashboard"],
     },
     "SCaMPR Precipitation": {
@@ -86,7 +81,6 @@ SOURCE_DEFAULTS: dict[str, dict[str, Any]] = {
         "generation_mode": "scheduled",
         "update_cadence": "hourly",
         "retention_policy": "rolling recent archive",
-        "default_render_mode": "surface",
         "processing_chain": ["door_scampr_refresher", "COG conversion", "TiTiler", "dashboard"],
     },
     "ECMWF Open Forecast": {
@@ -96,7 +90,6 @@ SOURCE_DEFAULTS: dict[str, dict[str, Any]] = {
         "generation_mode": "scheduled",
         "update_cadence": "every 6 h",
         "retention_policy": "rolling forecast archive",
-        "default_render_mode": "surface",
         "processing_chain": ["door_ecmwf_open_refresher", "COG conversion", "TiTiler", "dashboard"],
     },
     "GDPS Forecast": {
@@ -106,7 +99,6 @@ SOURCE_DEFAULTS: dict[str, dict[str, Any]] = {
         "generation_mode": "scheduled",
         "update_cadence": "every 12 h",
         "retention_policy": "rolling forecast archive",
-        "default_render_mode": "surface",
         "processing_chain": ["door_gdps_refresher", "COG conversion", "TiTiler", "dashboard"],
     },
     "ICON Forecast": {
@@ -116,7 +108,6 @@ SOURCE_DEFAULTS: dict[str, dict[str, Any]] = {
         "generation_mode": "scheduled",
         "update_cadence": "every 6 h",
         "retention_policy": "rolling forecast archive",
-        "default_render_mode": "surface",
         "processing_chain": ["door_icon_refresher", "COG conversion", "TiTiler", "dashboard"],
     },
     "HSAF Products": {
@@ -126,8 +117,7 @@ SOURCE_DEFAULTS: dict[str, dict[str, Any]] = {
         "generation_mode": "scheduled",
         "update_cadence": "product dependent",
         "retention_policy": "product dependent",
-        "default_render_mode": "native",
-        "processing_chain": ["door_hsaf_refresher", "COG conversion", "TiTiler", "dashboard"],
+        "processing_chain": ["H SAF access", "product-specific ingestion", "COG conversion", "dashboard"],
     },
     "MODIS Snow": {
         "product_key": "modis-snow",
@@ -136,8 +126,7 @@ SOURCE_DEFAULTS: dict[str, dict[str, Any]] = {
         "generation_mode": "scheduled",
         "update_cadence": "daily, with upstream lag",
         "retention_policy": "rolling recent archive",
-        "default_render_mode": "zones",
-        "processing_chain": ["door_modis_refresher", "COG conversion", "zones/contours", "dashboard"],
+        "processing_chain": ["door_modis_refresher", "COG conversion", "product portrayal", "dashboard"],
     },
     "VIIRS FAPAR": {
         "product_key": "viirs-fapar",
@@ -146,8 +135,7 @@ SOURCE_DEFAULTS: dict[str, dict[str, Any]] = {
         "generation_mode": "scheduled",
         "update_cadence": "8-day composite",
         "retention_policy": "keep composite archive",
-        "default_render_mode": "zones",
-        "processing_chain": ["door_viirs_refresher", "COG conversion", "zones/contours", "dashboard"],
+        "processing_chain": ["door_viirs_refresher", "COG conversion", "product portrayal", "dashboard"],
     },
     "ACMAD CDI": {
         "product_key": "acmad-cdi",
@@ -156,8 +144,7 @@ SOURCE_DEFAULTS: dict[str, dict[str, Any]] = {
         "generation_mode": "scheduled",
         "update_cadence": "10-day product",
         "retention_policy": "keep dekadal archive",
-        "default_render_mode": "zones",
-        "processing_chain": ["door_acmad_refresher", "COG conversion", "zones/contours", "dashboard"],
+        "processing_chain": ["door_acmad_refresher", "COG conversion", "product portrayal", "dashboard"],
     },
     "SMAP Rootzone Soil Moisture": {
         "product_key": "smap-rootzone",
@@ -166,7 +153,6 @@ SOURCE_DEFAULTS: dict[str, dict[str, Any]] = {
         "generation_mode": "scheduled",
         "update_cadence": "3-hourly, with latency",
         "retention_policy": "rolling recent archive",
-        "default_render_mode": "surface",
         "processing_chain": ["door_smap_refresher", "COG conversion", "TiTiler", "dashboard"],
     },
     "Google Flood Status": {
@@ -176,7 +162,6 @@ SOURCE_DEFAULTS: dict[str, dict[str, Any]] = {
         "generation_mode": "scheduled",
         "update_cadence": "near real-time",
         "retention_policy": "rolling recent vector archive",
-        "default_render_mode": "vector",
         "processing_chain": ["google_flood_refresher", "GeoJSON/vector tables", "dashboard"],
         "alert_thresholds": ["no flooding", "above normal", "warning", "danger", "extreme"],
     },
@@ -195,7 +180,6 @@ DERIVED_PRODUCTS: list[dict[str, Any]] = [
         "generation_mode": "on-demand",
         "update_cadence": "computed per user request",
         "retention_policy": "derived COG cache under /data/derived/cumulative",
-        "default_render_mode": "surface",
         "depends_on": [
             "chirps",
             "imerg",
@@ -212,36 +196,6 @@ DERIVED_PRODUCTS: list[dict[str, Any]] = [
         "processing_chain": ["catalog cumulative endpoint", "derived COG writer", "TiTiler", "dashboard"],
     },
     {
-        "product_key": "classified-zones",
-        "name": "Classified Zones Overlay",
-        "provider": "Inhouse derived",
-        "category": "derived",
-        "variable_key": "classified",
-        "hazard_family": "multi-hazard",
-        "pipeline_type": "derived",
-        "generation_mode": "on-demand",
-        "update_cadence": "computed per user request",
-        "retention_policy": "response-only GeoJSON",
-        "default_render_mode": "zones",
-        "depends_on": ["modis-snow", "viirs-fapar", "acmad-cdi", "precip-cumulative"],
-        "processing_chain": ["catalog zones endpoint", "class breaks", "GeoJSON polygons", "dashboard"],
-    },
-    {
-        "product_key": "filled-contours",
-        "name": "Filled Contour Overlay",
-        "provider": "Inhouse derived",
-        "category": "derived",
-        "variable_key": "classified",
-        "hazard_family": "multi-hazard",
-        "pipeline_type": "derived",
-        "generation_mode": "on-demand",
-        "update_cadence": "computed per user request",
-        "retention_policy": "response-only GeoJSON",
-        "default_render_mode": "contour",
-        "depends_on": ["classified-zones"],
-        "processing_chain": ["catalog zones endpoint", "contour smoothing", "halo generation", "dashboard"],
-    },
-    {
         "product_key": "zonal-stats",
         "name": "Zonal Statistics",
         "provider": "Inhouse analytics",
@@ -252,7 +206,6 @@ DERIVED_PRODUCTS: list[dict[str, Any]] = [
         "generation_mode": "on-demand",
         "update_cadence": "computed per user request",
         "retention_policy": "analytics cache with TTL",
-        "default_render_mode": "timeseries",
         "depends_on": ["precip-cumulative", "chirps", "gfs", "gefs", "era5", "smap-rootzone"],
         "processing_chain": ["Celery analytics.zonal", "redis/db cache", "dashboard"],
     },
@@ -267,7 +220,6 @@ DERIVED_PRODUCTS: list[dict[str, Any]] = [
         "generation_mode": "on-demand",
         "update_cadence": "computed per user request",
         "retention_policy": "analytics cache with TTL",
-        "default_render_mode": "timeseries",
         "depends_on": ["precip-cumulative", "chirps", "gfs", "gefs", "era5", "smap-rootzone"],
         "processing_chain": ["Celery analytics.point_timeseries", "redis/db cache", "dashboard"],
     },
@@ -282,9 +234,190 @@ DERIVED_PRODUCTS: list[dict[str, Any]] = [
         "generation_mode": "on-demand",
         "update_cadence": "computed per user request",
         "retention_policy": "derived COG archive under /data/derived",
-        "default_render_mode": "surface",
         "depends_on": ["chirps", "gfs", "gefs", "era5", "smap-rootzone"],
         "processing_chain": ["Celery analytics.raster_math", "derived COG writer", "TiTiler", "dashboard"],
+    },
+    {
+        "product_key": "basin-average-rainfall",
+        "name": "Basin-Average Rainfall",
+        "provider": "Inhouse derived",
+        "category": "derived",
+        "variable_key": "basin_precip",
+        "hazard_family": "flood",
+        "pipeline_type": "derived",
+        "generation_mode": "scheduled-after-ingest",
+        "update_cadence": "every new precipitation observation",
+        "depends_on": ["precip-cumulative", "hydrological-terrain-baseline"],
+        "implementation_status": "planned",
+    },
+    {
+        "product_key": "rainfall-return-period",
+        "name": "Rainfall Return Period",
+        "provider": "Inhouse derived",
+        "category": "derived",
+        "variable_key": "return_period",
+        "hazard_family": "flood-landslide",
+        "pipeline_type": "derived",
+        "generation_mode": "scheduled-and-on-demand",
+        "update_cadence": "thresholds annually; evaluated per observation",
+        "depends_on": ["chirps", "imerg-final", "local-gauge-network"],
+        "implementation_status": "planned",
+    },
+    {
+        "product_key": "precip-product-disagreement",
+        "name": "Precipitation Product Disagreement",
+        "provider": "Inhouse derived",
+        "category": "derived",
+        "variable_key": "precip_disagreement",
+        "hazard_family": "data-quality",
+        "pipeline_type": "derived",
+        "generation_mode": "scheduled-after-ingest",
+        "update_cadence": "hourly",
+        "depends_on": ["imerg", "hsaf-products", "gsmap", "local-gauge-network"],
+        "implementation_status": "planned",
+    },
+    {
+        "product_key": "soil-saturation-index",
+        "name": "Soil Saturation Index",
+        "provider": "Inhouse derived",
+        "category": "derived",
+        "variable_key": "soil_saturation_percentile",
+        "hazard_family": "flood-landslide-drought",
+        "pipeline_type": "derived",
+        "generation_mode": "scheduled-after-ingest",
+        "update_cadence": "3-hourly / daily",
+        "depends_on": ["smap-rootzone", "era5-land", "h26"],
+        "implementation_status": "planned",
+    },
+    {
+        "product_key": "forecast-rainfall-probability",
+        "name": "Forecast Rainfall Probability",
+        "provider": "Inhouse derived",
+        "category": "derived",
+        "variable_key": "precip_exceedance_probability",
+        "hazard_family": "flood",
+        "pipeline_type": "derived",
+        "generation_mode": "scheduled-per-forecast-cycle",
+        "update_cadence": "every ensemble forecast cycle",
+        "depends_on": ["ecmwf-ens", "gefs"],
+        "implementation_status": "planned",
+    },
+    {
+        "product_key": "forecast-confidence",
+        "name": "Forecast Confidence",
+        "provider": "Inhouse derived",
+        "category": "derived",
+        "variable_key": "forecast_confidence",
+        "hazard_family": "multi-hazard",
+        "pipeline_type": "derived",
+        "generation_mode": "scheduled-per-forecast-cycle",
+        "update_cadence": "every forecast cycle",
+        "depends_on": ["ecmwf-ens", "gefs", "ecmwf-open", "gfs"],
+        "implementation_status": "planned",
+    },
+    {
+        "product_key": "spi",
+        "name": "Standardized Precipitation Index",
+        "provider": "Inhouse derived",
+        "category": "derived",
+        "variable_key": "spi",
+        "hazard_family": "drought",
+        "pipeline_type": "derived",
+        "generation_mode": "scheduled",
+        "update_cadence": "daily / monthly",
+        "depends_on": ["chirps"],
+        "implementation_status": "planned",
+    },
+    {
+        "product_key": "spei",
+        "name": "Standardized Precipitation Evapotranspiration Index",
+        "provider": "Inhouse derived",
+        "category": "derived",
+        "variable_key": "spei",
+        "hazard_family": "drought",
+        "pipeline_type": "derived",
+        "generation_mode": "scheduled",
+        "update_cadence": "monthly",
+        "depends_on": ["chirps", "era5-land"],
+        "implementation_status": "planned",
+    },
+    {
+        "product_key": "vegetation-condition-index",
+        "name": "Vegetation Condition Index",
+        "provider": "Inhouse derived",
+        "category": "derived",
+        "variable_key": "vci",
+        "hazard_family": "drought-agriculture-fire",
+        "pipeline_type": "derived",
+        "generation_mode": "scheduled-after-ingest",
+        "update_cadence": "8-16 days",
+        "depends_on": ["mod13", "vnp15a2h"],
+        "implementation_status": "planned",
+    },
+    {
+        "product_key": "fire-weather-index",
+        "name": "Fire Weather Index",
+        "provider": "Inhouse derived",
+        "category": "derived",
+        "variable_key": "fwi",
+        "hazard_family": "wildfire",
+        "pipeline_type": "derived",
+        "generation_mode": "stateful-scheduled",
+        "update_cadence": "hourly / daily",
+        "depends_on": ["ecmwf-open", "gfs", "smap-rootzone"],
+        "implementation_status": "planned",
+    },
+    {
+        "product_key": "active-fire-incident-score",
+        "name": "Active Fire Incident Score",
+        "provider": "Inhouse derived",
+        "category": "derived",
+        "variable_key": "fire_incident_score",
+        "hazard_family": "wildfire",
+        "pipeline_type": "derived",
+        "generation_mode": "event-driven",
+        "update_cadence": "each satellite update",
+        "depends_on": ["viirs-375-m", "mod14-myd14", "exposure-baseline"],
+        "implementation_status": "planned",
+    },
+    {
+        "product_key": "snow-cover-fraction",
+        "name": "Snow-Cover Fraction",
+        "provider": "Inhouse derived",
+        "category": "derived",
+        "variable_key": "snow_cover_fraction",
+        "hazard_family": "snow-water-resources",
+        "pipeline_type": "derived",
+        "generation_mode": "scheduled-after-ingest",
+        "update_cadence": "daily",
+        "depends_on": ["modis-snow", "hydrological-terrain-baseline"],
+        "implementation_status": "planned",
+    },
+    {
+        "product_key": "snowmelt-risk",
+        "name": "Snowmelt Risk",
+        "provider": "Inhouse derived",
+        "category": "derived",
+        "variable_key": "snowmelt_risk",
+        "hazard_family": "snowmelt-flood",
+        "pipeline_type": "derived",
+        "generation_mode": "scheduled-per-forecast-cycle",
+        "update_cadence": "every forecast cycle",
+        "depends_on": ["snow-cover-fraction", "h13", "ecmwf-open", "gfs", "soil-saturation-index"],
+        "implementation_status": "planned",
+    },
+    {
+        "product_key": "exposure-summary",
+        "name": "Exposure Summary",
+        "provider": "Inhouse derived",
+        "category": "derived",
+        "variable_key": "exposure_summary",
+        "hazard_family": "multi-hazard",
+        "pipeline_type": "derived",
+        "generation_mode": "event-driven",
+        "update_cadence": "every hazard-footprint update",
+        "depends_on": ["exposure-baseline"],
+        "implementation_status": "planned",
     },
 ]
 
@@ -308,13 +441,11 @@ ARCHITECTURE_BLUEPRINT = {
             "name": "Processing and Derived Products",
             "responsibilities": [
                 "build cumulative rasters",
-                "generate zones and contours",
                 "run zonal analytics and raster math",
                 "publish derived products without polluting raw source storage",
             ],
             "current_components": [
                 "catalog cumulative endpoint",
-                "catalog zones/contour endpoint",
                 "Celery analytics tasks",
             ],
         },
@@ -339,8 +470,8 @@ ARCHITECTURE_BLUEPRINT = {
             "name": "Operational Client",
             "responsibilities": [
                 "display multi-hazard layers",
-                "switch between raw and derived render modes",
-                "support accumulation, contours, zones, and analytics workflows",
+                "apply the authoritative portrayal and legend defined for each product",
+                "support accumulation and analytics workflows",
             ],
             "current_components": ["Next.js dashboard", "MapLibre client", "WebSocket update channel"],
         },
@@ -355,9 +486,87 @@ ARCHITECTURE_BLUEPRINT = {
 
 
 def _load_source_registry() -> list[dict[str, Any]]:
-    if not REGISTRY_PATH.exists():
-        return []
-    return json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
+    sources: dict[str, dict[str, Any]] = {}
+    if REGISTRY_PATH.exists():
+        for source in json.loads(REGISTRY_PATH.read_text(encoding="utf-8")):
+            sources[source["name"]] = source
+    if DATA_STACK_PATH.exists():
+        for source in json.loads(DATA_STACK_PATH.read_text(encoding="utf-8")):
+            # The workbook catalogue is authoritative; keep implementation notes
+            # from the legacy DOOR list when both describe the same product.
+            sources[source["name"]] = {**sources.get(source["name"], {}), **source}
+    return list(sources.values())
+
+
+def _product_key(source: dict[str, Any], defaults: dict[str, Any]) -> str:
+    if source.get("product_key"):
+        return source["product_key"]
+    if defaults.get("product_key"):
+        return defaults["product_key"]
+    value = source.get("product_code") or source["name"]
+    return re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
+
+
+def _pipeline_status(source: dict[str, Any], dataset_state: dict[str, Any] | None) -> str:
+    if dataset_state and int(dataset_state["asset_count"]) > 0:
+        return "operational"
+    if dataset_state:
+        return "waiting_for_data"
+    if source.get("pipeline_service"):
+        return "pipeline_not_registered"
+    if source.get("access"):
+        return "access_required"
+    return "planned"
+
+
+def _portrayal(product: dict[str, Any]) -> dict[str, str]:
+    """Map each product to the server-owned portrayal model used by DEWETRA."""
+    name = str(product.get("name", "")).lower()
+    category = str(product.get("category", "")).lower()
+    hazard = str(product.get("hazard_family", "")).lower()
+    data_type = str(product.get("data_type", "raster")).lower()
+
+    if data_type == "vector":
+        if any(token in name for token in ("gauge", "station", "sensor")):
+            return {
+                "layer_type": "SENSOR",
+                "legend_type": "SENSOR",
+                "style_source": "product-definition",
+                "interpolation": "nearest",
+            }
+        return {
+            "layer_type": "ADVANCED",
+            "legend_type": "ADVANCED",
+            "style_source": "product-definition",
+            "interpolation": "nearest",
+        }
+
+    if category == "static":
+        return {
+            "layer_type": "STATIC",
+            "legend_type": "FROMGEOSERVER",
+            "style_source": "product-definition",
+            "interpolation": "nearest",
+        }
+
+    if "precip" in name or "rain" in name or "precipitation" in hazard:
+        return {
+            "layer_type": "RAINFALL_FIELD",
+            "legend_type": "FROMGEOSERVER",
+            "style_source": "product-definition",
+            "interpolation": "bilinear",
+        }
+
+    categorical = any(
+        token in name
+        for token in ("snow", "land cover", "drought index", "cdi", "risk", "warning", "alert")
+    )
+    return {
+        "layer_type": "DYNAMIC",
+        "legend_type": "DYNAMIC_LEGEND" if categorical else "DYNAMIC_PALETTE",
+        "style_source": "product-definition",
+        "interpolation": "nearest" if categorical else "bilinear",
+    }
 
 
 def _dataset_status_index() -> dict[str, dict[str, Any]]:
@@ -380,20 +589,55 @@ def list_product_definitions() -> list[dict[str, Any]]:
     for source in _load_source_registry():
         defaults = SOURCE_DEFAULTS.get(source["name"], {})
         dataset_state = status_index.get(source["name"])
-        products.append(
-            {
-                **source,
-                **defaults,
-                "registered": bool(dataset_state),
-                "dataset_id": dataset_state["id"] if dataset_state else None,
-                "data_type": dataset_state["data_type"] if dataset_state else source.get("data_type", "raster"),
-                "latest_time": dataset_state["max_time"] if dataset_state else None,
-                "asset_count": int(dataset_state["asset_count"]) if dataset_state else 0,
-            }
-        )
+        pipeline_status = _pipeline_status(source, dataset_state)
+        item = {
+            **source,
+            **defaults,
+            "product_key": _product_key(source, defaults),
+            "pipeline_type": defaults.get("pipeline_type", "raw"),
+            "generation_mode": defaults.get("generation_mode", "scheduled"),
+            "update_cadence": defaults.get(
+                "update_cadence", source.get("temporal_resolution", "product dependent")
+            ),
+            "pipeline_status": pipeline_status,
+            "available": pipeline_status == "operational",
+            "registered": bool(dataset_state),
+            "dataset_id": dataset_state["id"] if dataset_state else None,
+            "data_type": dataset_state["data_type"] if dataset_state else source.get("data_type", "raster"),
+            "latest_time": dataset_state["max_time"] if dataset_state else None,
+            "asset_count": int(dataset_state["asset_count"]) if dataset_state else 0,
+        }
+        item["portrayal"] = _portrayal(item)
+        products.append(item)
 
-    products.extend(DERIVED_PRODUCTS)
+    for product in DERIVED_PRODUCTS:
+        item = {
+            **product,
+            "pipeline_status": (
+                "planned" if product.get("implementation_status") == "planned" else "available_on_demand"
+            ),
+            "available": product.get("implementation_status") != "planned",
+        }
+        item["portrayal"] = _portrayal(item)
+        products.append(item)
     return sorted(products, key=lambda item: (item.get("pipeline_type") != "raw", item["name"]))
+
+
+def get_stack_summary() -> dict[str, Any]:
+    products = list_product_definitions()
+    raw_products = [item for item in products if item.get("pipeline_type") == "raw"]
+    return {
+        "catalog_products": len(raw_products),
+        "v1_products": sum(bool(item.get("v1")) for item in raw_products),
+        "operational_products": sum(item.get("pipeline_status") == "operational" for item in raw_products),
+        "waiting_for_data": sum(item.get("pipeline_status") == "waiting_for_data" for item in raw_products),
+        "access_required": sum(item.get("pipeline_status") == "access_required" for item in raw_products),
+        "planned_products": sum(
+            item.get("pipeline_status") in {"planned", "pipeline_not_registered"} for item in raw_products
+        ),
+        "derived_products": sum(item.get("pipeline_type") == "derived" for item in products),
+        "source": "Lebanon_DEWETRA_Data_Stack.xlsx",
+    }
 
 
 def get_product_definition(product_key: str) -> dict[str, Any] | None:

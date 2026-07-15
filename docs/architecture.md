@@ -31,7 +31,7 @@ Current components:
 Responsibilities:
 
 - cumulative precipitation windows
-- zones and contour overlays
+- product-owned raster and vector portrayals
 - raster math
 - zonal and point analytics
 - future alert products
@@ -76,8 +76,8 @@ Current components:
 Responsibilities:
 
 - multi-hazard map interface
-- raw vs derived render modes
-- accumulation, zones, contours, analytics, and alert workflows
+- raw vs derived products with authoritative per-product styling
+- accumulation, analytics, and alert workflows
 - real-time update subscription
 
 Current components:

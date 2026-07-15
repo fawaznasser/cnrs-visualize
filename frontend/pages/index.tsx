@@ -37,7 +37,6 @@ type Asset = {
 };
 
 type CumulativeDirection = "past" | "future";
-type RasterViewMode = "native" | "smooth" | "surface" | "zones" | "contour";
 
 type CumulativeRaster = {
   dataset_id: string;
@@ -88,20 +87,10 @@ type GoogleFloodForecast = {
   forecast_ranges: GoogleFloodForecastRange[];
 };
 
-type ZonesOverlayResponse = {
-  dataset_id: string;
-  variable_key: string;
-  dataset_name: string;
-  threshold: number;
-  class_breaks: number[];
-  feature_count: number;
-  halo_zones?: GeoJSON.FeatureCollection;
-  zones: GeoJSON.FeatureCollection;
-};
-
 type ProductDefinition = {
   product_key: string;
   name: string;
+  catalog_name?: string;
   provider?: string;
   category?: string;
   hazard_family?: string;
@@ -109,7 +98,12 @@ type ProductDefinition = {
   generation_mode?: string;
   update_cadence?: string;
   retention_policy?: string;
-  default_render_mode?: string;
+  portrayal?: {
+    layer_type: string;
+    legend_type: string;
+    style_source: string;
+    interpolation?: "bilinear" | "nearest" | string;
+  };
   processing_chain?: string[];
   depends_on?: string[];
   registered?: boolean;
@@ -117,7 +111,27 @@ type ProductDefinition = {
   data_type?: string | null;
   latest_time?: string | null;
   asset_count?: number;
+  pipeline_status?: string;
+  available?: boolean;
+  v1?: boolean;
+  product_code?: string;
+  temporal_resolution?: string;
+  spatial_resolution?: string;
+  source_url?: string;
+  hazards?: string[];
 };
+
+type HazardNavigationKey =
+  | "all"
+  | "rainfall"
+  | "precipitation"
+  | "flood"
+  | "soil-moisture"
+  | "fire"
+  | "heat"
+  | "snow"
+  | "vegetation"
+  | "drought";
 
 type ArchitectureLayer = {
   name: string;
@@ -318,10 +332,8 @@ function productCadenceLabel(product: ProductDefinition | undefined) {
 }
 
 function productPipelineLabel(product: ProductDefinition | undefined) {
-  if (!product?.pipeline_type && !product?.default_render_mode) return "";
-  const left = product.pipeline_type || "raw";
-  const right = product.default_render_mode || "native";
-  return `${left} -> ${right}`;
+  if (!product?.pipeline_type) return "";
+  return product.pipeline_type;
 }
 
 function sourceStatusLabel(dataset: Dataset | undefined, variable: Variable | undefined, isActive: boolean) {
@@ -395,222 +407,6 @@ function isPrecipitationSelection(selection: RasterSelection | null) {
   return units === "mm" || units === "mm/h" || units === "mm/day";
 }
 
-function isForecastPrecipitationSelection(selection: RasterSelection | null) {
-  return Boolean(
-    selection &&
-    selection.dataset.category === "forecast" &&
-    isPrecipitationSelection(selection)
-  );
-}
-
-function defaultRasterViewMode(selection: RasterSelection | null): RasterViewMode {
-  if (!selection) return "native";
-  const datasetName = selection.dataset.name || "";
-  if (
-    datasetName === "ACMAD CDI" ||
-    datasetName === "MODIS Snow" ||
-    datasetName === "VIIRS FAPAR"
-  ) {
-    return "zones";
-  }
-  if (isForecastPrecipitationSelection(selection)) {
-    return "surface";
-  }
-  return "native";
-}
-
-function rasterViewModeNote(mode: RasterViewMode) {
-  if (mode === "zones") {
-    return "Merges active raster cells into filled zones for sparse products.";
-  }
-  if (mode === "contour") {
-    return "Renders classed filled contours with soft color bands and isolines.";
-  }
-  if (mode === "smooth") {
-    return "Interpolates the source grid to soften block edges.";
-  }
-  if (mode === "surface") {
-    return "Uses stronger smoothing and color lift for coarse rasters.";
-  }
-  return "Shows the source grid as published.";
-}
-
-function zonesThreshold(selection: RasterSelection | null, style: any) {
-  if (!selection) return 0;
-  if (selection.dataset.name === "MODIS Snow") return 1;
-  if (selection.dataset.name === "VIIRS FAPAR") return 0.08;
-  if (selection.dataset.name === "ACMAD CDI") return 0.5;
-  const min = Number(style?.rescale?.[0] ?? 0);
-  if (isPrecipitationSelection(selection)) {
-    return Math.max(1, min);
-  }
-  return Math.max(0, min);
-}
-
-function rgbaToCss(rgba: [number, number, number, number]) {
-  return `rgba(${rgba[0]}, ${rgba[1]}, ${rgba[2]}, ${(rgba[3] / 255).toFixed(3)})`;
-}
-
-function lightenCssColor(color: string, blend = 0.62) {
-  const normalized = color.trim();
-  if (normalized.startsWith("#")) {
-    const rgba = hexToRgba(normalized);
-    const mix = Math.max(0, Math.min(1, blend));
-    const r = Math.round(rgba[0] + (255 - rgba[0]) * mix);
-    const g = Math.round(rgba[1] + (255 - rgba[1]) * mix);
-    const b = Math.round(rgba[2] + (255 - rgba[2]) * mix);
-    return `rgba(${r}, ${g}, ${b}, ${(rgba[3] / 255).toFixed(3)})`;
-  }
-
-  const match = normalized.match(/rgba?\(([^)]+)\)/i);
-  if (!match) return color;
-  const parts = match[1].split(",").map((part) => part.trim());
-  const r = Number(parts[0]);
-  const g = Number(parts[1]);
-  const b = Number(parts[2]);
-  const a = parts[3] !== undefined ? Number(parts[3]) : 1;
-  if (![r, g, b].every(Number.isFinite)) return color;
-  const mix = Math.max(0, Math.min(1, blend));
-  const lr = Math.round(r + (255 - r) * mix);
-  const lg = Math.round(g + (255 - g) * mix);
-  const lb = Math.round(b + (255 - b) * mix);
-  const alpha = Number.isFinite(a) ? Math.max(0, Math.min(1, a)) : 1;
-  return `rgba(${lr}, ${lg}, ${lb}, ${alpha.toFixed(3)})`;
-}
-
-function zonePaletteFromColorMap(colorMap: TitilerColorMap) {
-  const entries = Object.entries(colorMap)
-    .map(([key, rgba]) => ({ idx: Number(key), rgba }))
-    .filter(
-      (entry): entry is { idx: number; rgba: [number, number, number, number] } =>
-        Number.isFinite(entry.idx) && Array.isArray(entry.rgba) && entry.rgba.length === 4
-    )
-    .sort((a, b) => a.idx - b.idx);
-
-  if (entries.length === 0) return null;
-
-  const fillEntry = entries[Math.min(entries.length - 1, Math.max(0, Math.floor(entries.length * 0.72)))];
-  const lineEntry = entries[Math.min(entries.length - 1, Math.max(0, Math.floor(entries.length * 0.9)))];
-  return {
-    fill: rgbaToCss(fillEntry.rgba),
-    line: rgbaToCss(lineEntry.rgba),
-    fillOpacity: 0.3,
-  };
-}
-
-function zoneColorsFromColorMap(colorMap: TitilerColorMap) {
-  const entries = Object.entries(colorMap)
-    .map(([key, rgba]) => ({ idx: Number(key), rgba }))
-    .filter(
-      (entry): entry is { idx: number; rgba: [number, number, number, number] } =>
-        Number.isFinite(entry.idx) && Array.isArray(entry.rgba) && entry.rgba.length === 4
-    )
-    .sort((a, b) => a.idx - b.idx);
-  const colors: string[] = [];
-  let lastColor = "";
-  entries.forEach(({ rgba }) => {
-    const color = rgbaToCss(rgba);
-    if (color !== lastColor) {
-      colors.push(color);
-      lastColor = color;
-    }
-  });
-  return colors;
-}
-
-function zonePalette(selection: RasterSelection | null, style: any) {
-  if (!selection) {
-    return { fill: "#2563eb", line: "#1d4ed8", fillOpacity: 0.32 };
-  }
-  if (style?.colormap && typeof style.colormap === "object") {
-    const derived = zonePaletteFromColorMap(style.colormap as TitilerColorMap);
-    if (derived) return derived;
-  }
-  switch (style?.colormap) {
-    case "blues":
-      return { fill: "#60a5fa", line: "#1d4ed8", fillOpacity: 0.34 };
-    case "inferno":
-      return { fill: "#f97316", line: "#7c2d12", fillOpacity: 0.3 };
-    case "ylgn":
-      return { fill: "#84cc16", line: "#3f6212", fillOpacity: 0.3 };
-    case "ylgnbu":
-      return { fill: "#14b8a6", line: "#155e75", fillOpacity: 0.3 };
-    case "viridis":
-      return { fill: "#22c55e", line: "#166534", fillOpacity: 0.3 };
-    case "turbo":
-      return { fill: "#f97316", line: "#1d4ed8", fillOpacity: 0.3 };
-    default:
-      break;
-  }
-  if (selection.dataset.name === "MODIS Snow") {
-    return { fill: "#7dd3fc", line: "#0ea5e9", fillOpacity: 0.34 };
-  }
-  if (selection.dataset.name === "ACMAD CDI") {
-    return { fill: "#2563eb", line: "#1d4ed8", fillOpacity: 0.3 };
-  }
-  return { fill: "#2563eb", line: "#1d4ed8", fillOpacity: 0.28 };
-}
-
-function zoneColors(selection: RasterSelection | null, style: any) {
-  if (style?.colormap && typeof style.colormap === "object") {
-    const derived = zoneColorsFromColorMap(style.colormap as TitilerColorMap);
-    if (derived.length > 0) return derived;
-  }
-  switch (style?.colormap) {
-    case "blues":
-      return ["#dbeafe", "#93c5fd", "#60a5fa", "#3b82f6", "#2563eb", "#1d4ed8"];
-    case "inferno":
-      return ["#fef3c7", "#fdba74", "#fb923c", "#f97316", "#ea580c", "#7c2d12"];
-    case "ylgn":
-      return ["#ecfccb", "#bef264", "#84cc16", "#65a30d", "#4d7c0f", "#365314"];
-    case "ylgnbu":
-      return ["#d9f99d", "#86efac", "#2dd4bf", "#14b8a6", "#0891b2", "#155e75"];
-    case "viridis":
-      return ["#a7f3d0", "#4ade80", "#22c55e", "#16a34a", "#15803d", "#166534"];
-    case "turbo":
-      return ["#fde68a", "#fb923c", "#f97316", "#ef4444", "#8b5cf6", "#1d4ed8"];
-    default:
-      break;
-  }
-  if (selection?.dataset.name === "MODIS Snow") {
-    return ["#e0f2fe", "#bae6fd", "#7dd3fc", "#38bdf8", "#0ea5e9", "#0369a1"];
-  }
-  if (selection?.dataset.name === "ACMAD CDI") {
-    return ["#bfdbfe", "#93c5fd", "#60a5fa", "#3b82f6", "#2563eb", "#1d4ed8"];
-  }
-  return ["#bfdbfe", "#93c5fd", "#60a5fa", "#3b82f6", "#2563eb", "#1d4ed8"];
-}
-
-function zoneClassBreaks(selection: RasterSelection | null, style: any) {
-  const min = Number(style?.rescale?.[0] ?? zonesThreshold(selection, style));
-  const max = Number(style?.rescale?.[1] ?? Math.max(min + 1, min + 5));
-  const colors = zoneColors(selection, style);
-  const classCount = Math.max(2, Math.min(colors.length, 8));
-  const lower = Number.isFinite(min) ? min : 0;
-  const upper = Number.isFinite(max) && max > lower ? max : lower + 1;
-  return Array.from({ length: classCount + 1 }, (_, index) =>
-    Number((lower + ((upper - lower) * index) / classCount).toFixed(4))
-  );
-}
-
-function effectivePrecipPaletteKey(selection: RasterSelection | null, settings: PrecipLegendSettings, viewMode: RasterViewMode) {
-  const darkPalettes = new Set(["mono-white", "charcoal-frost", "violet-white-wine", "peach-magenta-night"]);
-  if (isForecastPrecipitationSelection(selection) && viewMode !== "native" && darkPalettes.has(settings.paletteKey)) {
-    return "current";
-  }
-  return settings.paletteKey;
-}
-
-function effectivePrecipScale(selection: RasterSelection | null, settings: PrecipLegendSettings, viewMode: RasterViewMode) {
-  if (!isForecastPrecipitationSelection(selection) || viewMode === "native") {
-    return [settings.min, settings.max] as [number, number];
-  }
-
-  const safeMin = Math.max(0, settings.min);
-  const compressedMax = Math.min(settings.max, 120);
-  return [safeMin, Math.max(safeMin + 1, compressedMax)] as [number, number];
-}
-
 function cumulativeOptionByKey(value: string) {
   return CUMULATIVE_WINDOW_OPTIONS.find((option) => option.key === value) || null;
 }
@@ -650,39 +446,39 @@ function hasAssetsInWindow(
 function effectiveRasterStyle(
   selection: RasterSelection | null,
   precipSettings?: PrecipLegendSettings,
-  viewMode: RasterViewMode = "native"
+  cumulativeRaster?: CumulativeRaster | null
 ) {
   if (!selection) return {};
   const base = parseStyle(selection.variable.style_default);
   const isPrecipitationDataset = isPrecipitationSelection(selection);
 
   if (isPrecipitationDataset) {
+    const profile = precipitationPortrayalProfile(selection, cumulativeRaster);
     const baseSettings = precipSettings || {
       min: PRECIP_DEFAULT_MIN,
       max: PRECIP_DEFAULT_MAX,
       paletteKey: PRECIP_PALETTE_PRESETS[0].key,
+      auto: true,
     };
-    const settings = {
-      ...baseSettings,
-      paletteKey: effectivePrecipPaletteKey(selection, baseSettings, viewMode),
-    };
-    const rescale = effectivePrecipScale(selection, settings, viewMode);
-    const forecastSurface = isForecastPrecipitationSelection(selection) && viewMode === "surface";
-    const forecastSmooth = isForecastPrecipitationSelection(selection) && viewMode === "smooth";
+    const settings = baseSettings.auto === false
+      ? baseSettings
+      : { ...baseSettings, min: profile.min, max: profile.max, auto: true };
     return {
       ...base,
-      // Unified precipitation rendering across sources for direct visual comparison.
+      // DEWETRA-style product portrayal: the product owns its operational scale.
       nodata: -9999,
-      rescale,
-      colormap: buildPrecipColorMap(settings),
+      rescale: [settings.min, settings.max],
+      colormap: buildPrecipColorMap(settings, profile.breaks),
       legendMode: "precipitation-unified",
       precipSettings: settings,
-      opacity: forecastSurface ? 0.76 : forecastSmooth ? 0.8 : 0.84,
-      resampling: viewMode === "native" ? "bilinear" : "cubic",
-      brightnessMin: forecastSurface ? 0.08 : viewMode === "surface" ? 0.02 : 0,
-      brightnessMax: forecastSurface ? 1.08 : viewMode === "surface" ? 1.02 : 1,
-      contrast: forecastSurface ? 0.18 : viewMode === "surface" ? 0.08 : viewMode === "smooth" ? 0.04 : 0,
-      saturation: forecastSurface ? 0.28 : forecastSmooth ? 0.12 : viewMode === "surface" ? 0.1 : 0,
+      precipBreaks: profile.breaks,
+      portrayalMode: settings.auto ? "automatic-product" : "manual-override",
+      opacity: 0.84,
+      resampling: "bilinear",
+      brightnessMin: 0,
+      brightnessMax: 1,
+      contrast: 0,
+      saturation: 0,
     };
   }
 
@@ -694,26 +490,26 @@ function effectiveRasterStyle(
       rescale: [0.03, 0.5],
       colormap: "ylgnbu",
       opacity: 0.88,
-      resampling: viewMode === "native" ? "bilinear" : "cubic",
-      contrast: viewMode === "surface" ? 0.12 : viewMode === "smooth" ? 0.06 : 0,
-      saturation: viewMode === "surface" ? 0.16 : viewMode === "smooth" ? 0.08 : 0,
-      brightnessMin: viewMode === "surface" ? 0.02 : 0,
-      brightnessMax: viewMode === "surface" ? 1.04 : 1,
+      resampling: "bilinear",
+      contrast: 0,
+      saturation: 0,
+      brightnessMin: 0,
+      brightnessMax: 1,
     };
   }
 
   if (selection.dataset.name === "ACMAD CDI") {
     return {
       ...base,
-      // CDI is categorical drought intensity; allow an optional softened view for readability.
-      resampling: viewMode === "native" ? "nearest" : "cubic",
+      // CDI is categorical and must not be interpolated between classes.
+      resampling: "nearest",
       opacity: 0.82,
       rescale: [0, 5],
       colormap: "inferno",
-      contrast: viewMode === "surface" ? 0.16 : viewMode === "smooth" ? 0.08 : 0,
-      saturation: viewMode === "surface" ? 0.18 : viewMode === "smooth" ? 0.1 : 0,
-      brightnessMin: viewMode === "surface" ? 0.03 : 0,
-      brightnessMax: viewMode === "surface" ? 1.05 : 1,
+      contrast: 0,
+      saturation: 0,
+      brightnessMin: 0,
+      brightnessMax: 1,
     };
   }
 
@@ -724,11 +520,11 @@ function effectiveRasterStyle(
       rescale: [1, 100],
       colormap: "blues",
       opacity: 0.86,
-      resampling: viewMode === "native" ? "nearest" : "cubic",
-      contrast: viewMode === "surface" ? 0.14 : viewMode === "smooth" ? 0.08 : 0,
-      saturation: viewMode === "surface" ? 0.06 : 0,
-      brightnessMin: viewMode === "surface" ? 0.02 : 0,
-      brightnessMax: viewMode === "surface" ? 1.05 : 1,
+      resampling: "nearest",
+      contrast: 0,
+      saturation: 0,
+      brightnessMin: 0,
+      brightnessMax: 1,
     };
   }
 
@@ -739,24 +535,21 @@ function effectiveRasterStyle(
       rescale: [0.05, 0.9],
       colormap: "ylgn",
       opacity: 0.84,
-      resampling: viewMode === "native" ? "bilinear" : "cubic",
-      contrast: viewMode === "surface" ? 0.12 : viewMode === "smooth" ? 0.06 : 0,
-      saturation: viewMode === "surface" ? 0.18 : viewMode === "smooth" ? 0.1 : 0,
-      brightnessMin: viewMode === "surface" ? 0.02 : 0,
-      brightnessMax: viewMode === "surface" ? 1.03 : 1,
+      resampling: "bilinear",
+      contrast: 0,
+      saturation: 0,
+      brightnessMin: 0,
+      brightnessMax: 1,
     };
   }
 
   return {
     ...base,
-    resampling:
-      viewMode === "native"
-        ? base?.resampling || "bilinear"
-        : "cubic",
-    contrast: viewMode === "surface" ? 0.12 : viewMode === "smooth" ? 0.06 : base?.contrast ?? 0,
-    saturation: viewMode === "surface" ? 0.12 : viewMode === "smooth" ? 0.06 : base?.saturation ?? 0,
-    brightnessMin: viewMode === "surface" ? 0.02 : base?.brightnessMin ?? 0,
-    brightnessMax: viewMode === "surface" ? 1.03 : base?.brightnessMax ?? 1,
+    resampling: base?.resampling || "bilinear",
+    contrast: base?.contrast ?? 0,
+    saturation: base?.saturation ?? 0,
+    brightnessMin: base?.brightnessMin ?? 0,
+    brightnessMax: base?.brightnessMax ?? 1,
   };
 }
 
@@ -793,6 +586,7 @@ function buildTileUrl(uri: string, style: any, cacheBust?: string) {
 }
 
 type TitilerColorMap = Record<string, [number, number, number, number]>;
+type TitilerIntervalColorMap = Array<[[number, number], [number, number, number, number]]>;
 type PrecipPalettePreset = {
   key: string;
   label: string;
@@ -802,6 +596,7 @@ type PrecipLegendSettings = {
   min: number;
   max: number;
   paletteKey: string;
+  auto: boolean;
 };
 
 const PRECIP_DEFAULT_MIN = 0;
@@ -899,15 +694,76 @@ function precipPaletteByKey(key: string) {
   return PRECIP_PALETTE_PRESETS.find((preset) => preset.key === key) || PRECIP_PALETTE_PRESETS[0];
 }
 
-function buildPrecipColorMap(settings: PrecipLegendSettings): TitilerColorMap {
-  const palette = precipPaletteByKey(settings.paletteKey);
-  const colors = palette.colors;
-  const colorMap: TitilerColorMap = {};
+function precipitationPortrayalProfile(
+  selection: RasterSelection,
+  cumulativeRaster?: CumulativeRaster | null
+) {
+  if (cumulativeRaster) {
+    const hours = cumulativeRaster.window_hours;
+    const max = hours <= 3 ? 50 : hours <= 6 ? 80 : hours <= 12 ? 120 : hours <= 24 ? 200 : hours <= 48 ? 300 : 500;
+    return {
+      min: 0,
+      max,
+      breaks: [0, 0.2, 1, 2, 5, 10, 20, 50, max],
+    };
+  }
 
-  PRECIP_LEGEND_STOP_PCTS.forEach((pct, index) => {
-    colorMap[String(Math.round(pct * 255))] = hexToRgba(colors[Math.min(index, colors.length - 1)]);
-  });
-  colorMap["255"] = hexToRgba(colors[colors.length - 1]);
+  const name = selection.dataset.name;
+  if (name === "PERSIANN PDIRNow Hourly Precipitation" || name === "GSMaP Precipitation" || name === "SCaMPR Precipitation") {
+    return { min: 0, max: 50, breaks: [0, 0.1, 0.5, 1, 2, 5, 10, 25, 50] };
+  }
+  if (name === "ERA5 Reanalysis Precipitation") {
+    return { min: 0, max: 50, breaks: [0, 0.1, 0.5, 1, 2, 5, 10, 25, 50] };
+  }
+  if (name === "CHIRPS Daily Precipitation") {
+    return { min: 0, max: 200, breaks: [0, 0.5, 1, 2, 5, 10, 25, 50, 200] };
+  }
+  return { min: 0, max: 200, breaks: [0, 0.1, 0.5, 1, 2, 5, 10, 50, 200] };
+}
+
+function interpolateRgba(
+  start: [number, number, number, number],
+  end: [number, number, number, number],
+  amount: number
+): [number, number, number, number] {
+  const t = Math.max(0, Math.min(1, amount));
+  return [
+    Math.round(start[0] + (end[0] - start[0]) * t),
+    Math.round(start[1] + (end[1] - start[1]) * t),
+    Math.round(start[2] + (end[2] - start[2]) * t),
+    Math.round(start[3] + (end[3] - start[3]) * t),
+  ];
+}
+
+function buildPrecipColorMap(settings: PrecipLegendSettings, breaks?: number[]): TitilerIntervalColorMap {
+  const palette = precipPaletteByKey(settings.paletteKey);
+  const colors = palette.colors.map(hexToRgba);
+  const colorMap: TitilerIntervalColorMap = [];
+  const scaleBreaks = breaks?.length === colors.length
+    ? breaks
+    : PRECIP_LEGEND_STOP_PCTS.map((pct) => settings.min + (settings.max - settings.min) * pct);
+
+  // Compact interval maps avoid oversized tile URLs while preserving smooth visual steps.
+  const intervalCount = 64;
+  for (let index = 0; index < intervalCount; index += 1) {
+    const lower = (index * 256) / intervalCount;
+    const upper = ((index + 1) * 256) / intervalCount;
+    const normalizedValue = (lower + upper) / 2;
+    const value = settings.min + ((settings.max - settings.min) * normalizedValue) / 255;
+    if (index === 0 || value <= 0) {
+      colorMap.push([[lower, upper], [0, 0, 0, 0]]);
+      continue;
+    }
+    let segment = scaleBreaks.findIndex((breakValue) => value <= breakValue) - 1;
+    if (segment < 0) segment = 0;
+    if (segment >= scaleBreaks.length - 1) segment = scaleBreaks.length - 2;
+    const start = scaleBreaks[segment];
+    const end = scaleBreaks[segment + 1];
+    const amount = end > start ? (value - start) / (end - start) : 0;
+    const rgba = interpolateRgba(colors[segment], colors[Math.min(segment + 1, colors.length - 1)], amount);
+    rgba[3] = Math.round(255 * Math.min(1, Math.max(0.22, value / Math.max(0.5, scaleBreaks[2] || 1))));
+    colorMap.push([[lower, upper], rgba]);
+  }
   return colorMap;
 }
 
@@ -981,13 +837,15 @@ function legendGradient(style: any, exactGradient?: string | null) {
     return exactGradient;
   }
   if (style?.legendMode === "precipitation-unified") {
+    const palette = precipPaletteByKey(style?.precipSettings?.paletteKey || PRECIP_PALETTE_PRESETS[0].key);
+    const paletteGradient = `linear-gradient(90deg, ${palette.colors.join(", ")})`;
     if (style?.colormap && typeof style.colormap === "object") {
       return (
         toExactLegendGradient(style.colormap as TitilerColorMap) ||
-        "linear-gradient(90deg, #fff4cc 0%, #e6d55e 10%, #caf147 22%, #54dc25 38%, #14a024 54%, #0885f6 70%, #447bf6 82%, #751bec 92%, #d010c0 100%)"
+        paletteGradient
       );
     }
-    return "linear-gradient(90deg, #fff4cc 0%, #e6d55e 10%, #caf147 22%, #54dc25 38%, #14a024 54%, #0885f6 70%, #447bf6 82%, #751bec 92%, #d010c0 100%)";
+    return paletteGradient;
   }
   switch (style?.colormap) {
     case "blues":
@@ -1010,6 +868,8 @@ function legendTicks(style: any) {
         const settings = style?.precipSettings || {
           min: PRECIP_DEFAULT_MIN,
           max: PRECIP_DEFAULT_MAX,
+          paletteKey: PRECIP_PALETTE_PRESETS[0].key,
+          auto: true,
         };
         return [...precipLegendTicks(settings).map((value) => String(value)), String(PRECIP_CAP_MAX)];
     }
@@ -1033,7 +893,7 @@ function legendTicks(style: any) {
 function legendTitle(selection: RasterSelection | null, style: any) {
   if (!selection) return "";
   if (isUnifiedPrecipLegend(style)) {
-    return "Precipitation (Unified Scale, mm)";
+    return "Precipitation (Product Scale, mm)";
   }
   return `${displayVariableName(selection.dataset, selection.variable)} (${displayVariableUnits(selection.dataset, selection.variable)})`;
 }
@@ -1041,7 +901,8 @@ function legendTitle(selection: RasterSelection | null, style: any) {
 function legendSubtitle(selection: RasterSelection | null, style: any, cumulativeRaster?: CumulativeRaster | null) {
   if (!selection) return "";
   if (isUnifiedPrecipLegend(style)) {
-    const base = `Same legend for all precipitation sources - Current: ${displayDatasetName(selection.dataset)}`;
+    const mode = style?.portrayalMode === "manual-override" ? "Manual palette override" : "Automatic source portrayal";
+    const base = `${mode} - ${displayDatasetName(selection.dataset)}`;
     if (cumulativeRaster) {
       return `${base} - ${cumulativeRaster.label}`;
     }
@@ -1061,10 +922,11 @@ function legendHint(selection: RasterSelection | null) {
 function legendInterpretation(style: any, selection: RasterSelection | null) {
   if (!selection) return [];
   if (isUnifiedPrecipLegend(style)) {
+      const max = Number(style?.precipSettings?.max ?? PRECIP_DEFAULT_MAX);
       return [
-        "Fine color detail: 0 to 300 mm",
-        "300+ uses one constant extreme color up to 1000 mm",
-        "Use the 300+ break to spot exceptional accumulations quickly",
+        `Transparent: 0 mm / NoData`,
+        `Product-calibrated detail: 0 to ${max} mm`,
+        `${max}+ uses the highest-intensity color`,
       ];
   }
   const min = Number(style?.rescale?.[0] ?? 0);
@@ -1321,6 +1183,41 @@ const featuredSources = [
     { key: "acmad", label: "ACMAD", match: "ACMAD CDI" },
   ];
 
+const hazardNavigationItems: Array<{
+  key: HazardNavigationKey;
+  label: string;
+  shortLabel: string;
+  description: string;
+}> = [
+  { key: "all", label: "All sources", shortLabel: "All", description: "Every connected operational data source" },
+  { key: "rainfall", label: "Rainfall", shortLabel: "Rain", description: "Observed and reanalysis rainfall products" },
+  { key: "precipitation", label: "Precipitation", shortLabel: "Forecast", description: "Deterministic and ensemble precipitation forecasts" },
+  { key: "flood", label: "Floods", shortLabel: "Flood", description: "River forecasts, gauges and flood status" },
+  { key: "soil-moisture", label: "Soil moisture", shortLabel: "Soil", description: "Surface and root-zone wetness monitoring" },
+  { key: "fire", label: "Fire", shortLabel: "Fire", description: "Active fire and fire-weather products" },
+  { key: "heat", label: "Heat", shortLabel: "Heat", description: "Temperature extremes and heat-stress products" },
+  { key: "snow", label: "Snow", shortLabel: "Snow", description: "Snow cover and snow-water monitoring" },
+  { key: "vegetation", label: "Vegetation", shortLabel: "Veg", description: "Vegetation condition and FAPAR products" },
+  { key: "drought", label: "Drought", shortLabel: "Drought", description: "Continental and local drought indicators" },
+];
+
+function datasetHazardNavigationKey(
+  dataset: Dataset | undefined,
+  variable: Variable | undefined
+): HazardNavigationKey | null {
+  if (!dataset || !variable) return null;
+  const signature = `${dataset.name} ${variable.variable_key} ${variable.display_name}`.toLowerCase();
+  if (dataset.data_type === "vector" || signature.includes("flood")) return "flood";
+  if (signature.includes("soil") || signature.includes("smap")) return "soil-moisture";
+  if (signature.includes("snow") || signature.includes("modis")) return "snow";
+  if (signature.includes("fapar") || signature.includes("vegetation") || signature.includes("viirs")) return "vegetation";
+  if (signature.includes("drought") || signature.includes("acmad") || signature.includes("cdi")) return "drought";
+  if (signature.includes("precip") || signature.includes("rain")) {
+    return dataset.category === "forecast" ? "precipitation" : "rainfall";
+  }
+  return null;
+}
+
 export default function Home() {
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<any>(null);
@@ -1339,10 +1236,6 @@ export default function Home() {
   const [activeRaster, setActiveRaster] = useState<RasterSelection | null>(null);
   const [activeVectors, setActiveVectors] = useState<VectorLayer[]>([]);
   const [opacity, setOpacity] = useState(0.8);
-  const [rasterViewMode, setRasterViewMode] = useState<RasterViewMode>("native");
-  const [zonesOverlay, setZonesOverlay] = useState<ZonesOverlayResponse | null>(null);
-  const [zonesLoading, setZonesLoading] = useState(false);
-  const [zonesError, setZonesError] = useState<string | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const playIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({});
@@ -1402,9 +1295,13 @@ export default function Home() {
   const [pointPickMode, setPointPickMode] = useState(false);
   const [vectorRefreshNonce, setVectorRefreshNonce] = useState(0);
   const [pulsePhase, setPulsePhase] = useState(0);
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const sidebarOpen = false;
   const [panelOpen, setPanelOpen] = useState(true);
   const [legendOpen, setLegendOpen] = useState(true);
+  const [sourceCatalogueView, setSourceCatalogueView] = useState("all");
+  const [hazardMenuOpen, setHazardMenuOpen] = useState(false);
+  const [activeHazardNavigation, setActiveHazardNavigation] = useState<HazardNavigationKey>("all");
+  const [sourceSearch, setSourceSearch] = useState("");
   const [cursorPosition, setCursorPosition] = useState<{ lng: number; lat: number } | null>(null);
   const [universePointer, setUniversePointer] = useState({ x: 0.5, y: 0.5 });
   const [isClientMounted, setIsClientMounted] = useState(false);
@@ -1417,11 +1314,8 @@ export default function Home() {
     min: PRECIP_DEFAULT_MIN,
     max: PRECIP_DEFAULT_MAX,
     paletteKey: PRECIP_PALETTE_PRESETS[0].key,
+    auto: true,
   });
-
-  useEffect(() => {
-    setRasterViewMode(defaultRasterViewMode(activeRaster));
-  }, [activeRaster?.dataset.id, activeRaster?.variable.variable_key]);
 
   activeVectorsRef.current = activeVectors;
   activeRasterRef.current = activeRaster;
@@ -1760,6 +1654,10 @@ export default function Home() {
     }, {});
   }, [productRegistry]);
 
+  const activeRasterProduct = activeRaster
+    ? productRegistryByDatasetName[activeRaster.dataset.name]
+    : undefined;
+
   const featuredDatasetButtons = useMemo(() => {
     const datasetList = Array.isArray(datasets) ? datasets : [];
     return featuredSources.map((source) => {
@@ -1784,11 +1682,80 @@ export default function Home() {
     });
   }, [datasets, activeVectors, activeRaster, productRegistryByDatasetName]);
 
+  const hazardNavigationSources = useMemo(() => {
+    return featuredDatasetButtons.filter(({ dataset, variable }) => {
+      if (!dataset || !variable) return false;
+      return activeHazardNavigation === "all" || datasetHazardNavigationKey(dataset, variable) === activeHazardNavigation;
+    });
+  }, [featuredDatasetButtons, activeHazardNavigation]);
+
+  const hazardNavigationCounts = useMemo(() => {
+    return featuredDatasetButtons.reduce<Record<HazardNavigationKey, number>>(
+      (counts, item) => {
+        const key = datasetHazardNavigationKey(item.dataset, item.variable);
+        if (item.dataset && item.variable) {
+          counts.all += 1;
+        }
+        if (key && item.dataset && item.variable) {
+          counts[key] += 1;
+        }
+        return counts;
+      },
+      {
+        all: 0,
+        rainfall: 0,
+        precipitation: 0,
+        flood: 0,
+        "soil-moisture": 0,
+        fire: 0,
+        heat: 0,
+        snow: 0,
+        vegetation: 0,
+        drought: 0,
+      }
+    );
+  }, [featuredDatasetButtons]);
+
+  const sourceMatchesCatalogueView = (dataset: Dataset | undefined) => {
+    if (sourceCatalogueView === "all") return true;
+    if (!dataset) return sourceCatalogueView === "all";
+    if (sourceCatalogueView === "hazards") {
+      return dataset.data_type === "vector" || dataset.name.toLowerCase().includes("flood");
+    }
+    return dataset.category === sourceCatalogueView;
+  };
+
+  const sourceMatchesSearch = (dataset: Dataset | undefined, label = "") => {
+    const query = sourceSearch.trim().toLowerCase();
+    if (!query) return true;
+    return `${label} ${dataset?.name || ""} ${dataset?.provider || ""}`.toLowerCase().includes(query);
+  };
+
+  const visibleFeaturedDatasetButtons = featuredDatasetButtons.filter(({ source, dataset }) =>
+    sourceMatchesCatalogueView(dataset) && sourceMatchesSearch(dataset, source.label)
+  );
+
+  const visibleDatasetsByCategory = Object.entries(datasetsByCategory).reduce<Record<string, Dataset[]>>(
+    (acc, [category, items]) => {
+      const visibleItems = items.filter(
+        (dataset) => sourceMatchesCatalogueView(dataset) && sourceMatchesSearch(dataset, displayDatasetName(dataset))
+      );
+      if (visibleItems.length > 0) acc[category] = visibleItems;
+      return acc;
+    },
+    {}
+  );
+
   const productSummary = useMemo(() => {
     const raw = productRegistry.filter((item) => item.pipeline_type === "raw").length;
     const derived = productRegistry.filter((item) => item.pipeline_type === "derived").length;
     return { raw, derived };
   }, [productRegistry]);
+
+  const v1SourceProducts = useMemo(
+    () => productRegistry.filter((item) => item.pipeline_type === "raw" && item.v1),
+    [productRegistry]
+  );
 
   const floodLayerActive = useMemo(
     () =>
@@ -1800,68 +1767,8 @@ export default function Home() {
   );
 
   const rasterStyle = useMemo(() => {
-    return effectiveRasterStyle(activeRaster, precipLegendSettings, rasterViewMode);
-  }, [activeRaster, precipLegendSettings, rasterViewMode]);
-
-  useEffect(() => {
-    if (!activeRaster || (rasterViewMode !== "zones" && rasterViewMode !== "contour")) {
-      setZonesOverlay(null);
-      setZonesLoading(false);
-      setZonesError(null);
-      return;
-    }
-
-    const currentAsset = activeRaster.assets[activeRaster.selectedIndex] || null;
-    const threshold = zonesThreshold(activeRaster, rasterStyle);
-    const classBreaks = zoneClassBreaks(activeRaster, rasterStyle);
-    const params = new URLSearchParams({
-      variable_key: activeRaster.variable.variable_key,
-      min_value: String(threshold),
-      breaks: classBreaks.join(","),
-    });
-    if (rasterViewMode === "zones") {
-      params.set("smooth", "true");
-    }
-    if (rasterViewMode === "contour") {
-      params.set("contour", "true");
-    }
-    if (currentAsset?.time) {
-      params.set("time", currentAsset.time);
-    }
-    if (cumulativeRaster?.uri) {
-      params.set("uri", cumulativeRaster.uri);
-    }
-
-    let cancelled = false;
-    setZonesLoading(true);
-    setZonesError(null);
-
-    apiFetch(`${API_BASE}/datasets/${activeRaster.dataset.id}/zones?${params.toString()}`)
-      .then(async (response) => {
-        if (!response.ok) {
-          const detail = await response.text();
-          throw new Error(detail || `Zones request failed (${response.status})`);
-        }
-        return response.json();
-      })
-      .then((data: ZonesOverlayResponse) => {
-        if (cancelled) return;
-        setZonesOverlay(data);
-      })
-      .catch((error) => {
-        if (cancelled) return;
-        setZonesOverlay(null);
-        setZonesError(error?.message || "Unable to build zones overlay");
-      })
-      .finally(() => {
-        if (cancelled) return;
-        setZonesLoading(false);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [activeRaster, rasterStyle, rasterViewMode, cumulativeRaster]);
+    return effectiveRasterStyle(activeRaster, precipLegendSettings, cumulativeRaster);
+  }, [activeRaster, precipLegendSettings, cumulativeRaster]);
 
   const availableCumulativeOptions = useMemo(() => {
     if (!activeRaster || !isPrecipitationSelection(activeRaster)) {
@@ -1941,13 +1848,13 @@ export default function Home() {
     if (!activeRaster) {
       return;
     }
-    const style = effectiveRasterStyle(activeRaster, precipLegendSettings, rasterViewMode);
+    const style = effectiveRasterStyle(activeRaster, precipLegendSettings, cumulativeRaster);
     if (typeof style.opacity === "number") {
       setOpacity(style.opacity);
     } else {
       setOpacity(0.8);
     }
-  }, [activeRaster, precipLegendSettings, rasterViewMode]);
+  }, [activeRaster, precipLegendSettings, cumulativeRaster]);
 
   useEffect(() => {
     if (!activeRaster || !isPrecipitationSelection(activeRaster) || cumulativeMode === "instant") {
@@ -2098,28 +2005,10 @@ export default function Home() {
     if (!map || !mapReady) return;
     const sourceId = "active-raster";
     const layerId = "active-raster";
-    const softLayerId = "active-raster-soft";
-    const zonesSourceId = "active-raster-zones";
-    const zonesFillLayerId = "active-raster-zones-fill";
-    const zonesLineLayerId = "active-raster-zones-line";
-    const renderModeUsesLinear =
+    const usesLinearInterpolation =
       rasterStyle?.resampling === "bilinear" || rasterStyle?.resampling === "cubic";
-    const shouldAddSoftLayer = rasterViewMode === "surface";
-    const forecastSurface = isForecastPrecipitationSelection(activeRaster) && rasterViewMode === "surface";
 
     if (!activeRaster) {
-      if (map.getLayer(zonesLineLayerId)) {
-        map.removeLayer(zonesLineLayerId);
-      }
-      if (map.getLayer(zonesFillLayerId)) {
-        map.removeLayer(zonesFillLayerId);
-      }
-      if (map.getSource(zonesSourceId)) {
-        map.removeSource(zonesSourceId);
-      }
-      if (map.getLayer(softLayerId)) {
-        map.removeLayer(softLayerId);
-      }
       if (map.getLayer(layerId)) {
         map.removeLayer(layerId);
       }
@@ -2131,24 +2020,8 @@ export default function Home() {
 
     if (!renderedRasterUri) return;
 
-    if (rasterViewMode === "zones" || rasterViewMode === "contour") {
-      if (map.getLayer(softLayerId)) {
-        map.removeLayer(softLayerId);
-      }
-      if (map.getLayer(layerId)) {
-        map.removeLayer(layerId);
-      }
-      if (map.getSource(sourceId)) {
-        map.removeSource(sourceId);
-      }
-      return;
-    }
-
     const tileUrl = buildTileUrl(renderedRasterUri, rasterStyle, String(Date.now()));
 
-    if (map.getLayer(softLayerId)) {
-      map.removeLayer(softLayerId);
-    }
     if (map.getLayer(layerId)) {
       map.removeLayer(layerId);
     }
@@ -2164,157 +2037,21 @@ export default function Home() {
       maxzoom: 12,
     });
 
-    if (shouldAddSoftLayer) {
-      map.addLayer({
-        id: softLayerId,
-        type: "raster",
-        source: sourceId,
-        minzoom: 0,
-        paint: {
-          "raster-opacity": forecastSurface ? Math.min(0.48, opacity * 0.62) : Math.min(0.24, opacity * 0.3),
-          "raster-resampling": "linear",
-          "raster-contrast": forecastSurface ? Math.max(0.14, (rasterStyle?.contrast ?? 0) * 0.7) : (rasterStyle?.contrast ?? 0) * 0.4,
-          "raster-saturation": forecastSurface ? Math.max(0.26, (rasterStyle?.saturation ?? 0) * 0.95) : Math.max(0.08, (rasterStyle?.saturation ?? 0) * 0.75),
-          "raster-brightness-min": forecastSurface ? Math.max(0.04, (rasterStyle?.brightnessMin ?? 0) * 0.9) : Math.max(0, (rasterStyle?.brightnessMin ?? 0) * 0.5),
-          "raster-brightness-max": forecastSurface ? Math.min(1.18, (rasterStyle?.brightnessMax ?? 1) + 0.08) : Math.min(1.08, (rasterStyle?.brightnessMax ?? 1) + 0.02),
-        },
-      });
-    }
-
     map.addLayer({
       id: layerId,
       type: "raster",
       source: sourceId,
       minzoom: 0,
       paint: {
-        "raster-opacity": forecastSurface ? Math.min(0.68, opacity * 0.82) : opacity,
-        "raster-resampling": renderModeUsesLinear ? "linear" : "nearest",
-        "raster-contrast": forecastSurface ? Math.max(0.22, rasterStyle?.contrast ?? 0) : rasterStyle?.contrast ?? 0,
-        "raster-saturation": forecastSurface ? Math.max(0.34, rasterStyle?.saturation ?? 0) : rasterStyle?.saturation ?? 0,
-        "raster-brightness-min": forecastSurface ? Math.max(0.06, rasterStyle?.brightnessMin ?? 0) : rasterStyle?.brightnessMin ?? 0,
-        "raster-brightness-max": forecastSurface ? Math.min(1.2, (rasterStyle?.brightnessMax ?? 1) + 0.08) : rasterStyle?.brightnessMax ?? 1,
+        "raster-opacity": opacity,
+        "raster-resampling": usesLinearInterpolation ? "linear" : "nearest",
+        "raster-contrast": rasterStyle?.contrast ?? 0,
+        "raster-saturation": rasterStyle?.saturation ?? 0,
+        "raster-brightness-min": rasterStyle?.brightnessMin ?? 0,
+        "raster-brightness-max": rasterStyle?.brightnessMax ?? 1,
       },
     });
-  }, [activeRaster, renderedRasterUri, rasterStyle, opacity, mapReady, rasterViewMode, styleVersion]);
-
-  useEffect(() => {
-    const map = mapRef.current;
-    if (!map || !mapReady) return;
-    const sourceId = "active-raster-zones";
-    const haloSourceId = "active-raster-zones-halo";
-    const fillLayerId = "active-raster-zones-fill";
-    const lineLayerId = "active-raster-zones-line";
-    const contourFillLayerId = "active-raster-contour-fill";
-    const contourLineLayerId = "active-raster-contour-line";
-    const haloFillLayerId = "active-raster-zones-halo-fill";
-
-    [lineLayerId, fillLayerId, contourLineLayerId, contourFillLayerId, haloFillLayerId].forEach((id) => {
-      if (map.getLayer(id)) {
-        map.removeLayer(id);
-      }
-    });
-    [sourceId, haloSourceId].forEach((id) => {
-      if (map.getSource(id)) {
-        map.removeSource(id);
-      }
-    });
-
-    if (
-      !activeRaster ||
-      (rasterViewMode !== "zones" && rasterViewMode !== "contour") ||
-      !zonesOverlay?.zones
-    ) {
-      return;
-    }
-
-    const palette = zonePalette(activeRaster, rasterStyle);
-    const colors = zoneColors(activeRaster, rasterStyle);
-    const classBreaks = zonesOverlay.class_breaks || [];
-    const classCount = Math.max(1, classBreaks.length - 1);
-    const precipZones = isPrecipitationSelection(activeRaster);
-    const contourMode = rasterViewMode === "contour";
-    const fillMatch: any[] = ["match", ["get", "class_index"]];
-    const lineMatch: any[] = ["match", ["get", "class_index"]];
-    const haloFillMatch: any[] = ["match", ["get", "class_index"]];
-    const fillOpacityMatch: any[] = ["match", ["get", "class_index"]];
-    for (let index = 0; index < classCount; index += 1) {
-      const color = colors[Math.min(index, colors.length - 1)] || palette.fill;
-      fillMatch.push(index, color);
-      lineMatch.push(index, color);
-      haloFillMatch.push(index, lightenCssColor(color, contourMode ? 0.78 : 0.72));
-      const opacityFactor = precipZones
-        ? contourMode
-          ? 0.12 + (index / Math.max(1, classCount - 1)) * 0.28
-          : 0.22 + (index / Math.max(1, classCount - 1)) * 0.42
-        : palette.fillOpacity;
-      fillOpacityMatch.push(
-        index,
-        Math.min(
-          contourMode ? 0.62 : 0.84,
-          opacityFactor * Math.max(contourMode ? 0.55 : 0.45, opacity)
-        )
-      );
-    }
-    fillMatch.push(palette.fill);
-    lineMatch.push(palette.line);
-    haloFillMatch.push(lightenCssColor(palette.fill, contourMode ? 0.78 : 0.72));
-    fillOpacityMatch.push(
-      Math.min(contourMode ? 0.56 : 0.7, palette.fillOpacity * Math.max(0.35, opacity))
-    );
-    const haloOpacityMatch: any[] = ["match", ["get", "class_index"]];
-    for (let index = 0; index < classCount; index += 1) {
-      const opacityFactor = precipZones
-        ? contourMode
-          ? 0.06 + (index / Math.max(1, classCount - 1)) * 0.12
-          : 0.04 + (index / Math.max(1, classCount - 1)) * 0.1
-        : 0.08;
-      haloOpacityMatch.push(index, Math.min(contourMode ? 0.2 : 0.16, opacityFactor * Math.max(0.45, opacity)));
-    }
-    haloOpacityMatch.push(Math.min(contourMode ? 0.18 : 0.14, Math.max(0.06, opacity * 0.12)));
-
-    map.addSource(sourceId, {
-      type: "geojson",
-      data: zonesOverlay.zones as GeoJSON.FeatureCollection,
-    });
-    if (zonesOverlay.halo_zones?.features?.length) {
-      map.addSource(haloSourceId, {
-        type: "geojson",
-        data: zonesOverlay.halo_zones as GeoJSON.FeatureCollection,
-      });
-      map.addLayer({
-        id: haloFillLayerId,
-        type: "fill",
-        source: haloSourceId,
-        paint: {
-          "fill-color": haloFillMatch as any,
-          "fill-opacity": haloOpacityMatch as any,
-        },
-      });
-    }
-
-    map.addLayer({
-      id: contourMode ? contourFillLayerId : fillLayerId,
-      type: "fill",
-      source: sourceId,
-      paint: {
-        "fill-color": fillMatch as any,
-        "fill-opacity": precipZones
-          ? (fillOpacityMatch as any)
-          : Math.min(0.7, palette.fillOpacity * Math.max(0.35, opacity)),
-      },
-    });
-
-    map.addLayer({
-      id: contourMode ? contourLineLayerId : lineLayerId,
-      type: "line",
-      source: sourceId,
-      paint: {
-        "line-color": lineMatch as any,
-        "line-width": precipZones ? 0 : contourMode ? 1.15 : 1.4,
-        "line-opacity": precipZones ? 0 : contourMode ? 0.6 : Math.min(0.95, 0.45 + opacity * 0.35),
-      },
-    });
-  }, [activeRaster, mapReady, opacity, rasterViewMode, zonesOverlay, styleVersion]);
+  }, [activeRaster, renderedRasterUri, rasterStyle, opacity, mapReady, styleVersion]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -2852,8 +2589,6 @@ export default function Home() {
   };
 
   const initialUiReady = isClientMounted && mapReady && datasetsLoaded && apiStatus !== "checking";
-  const legendLeft = sidebarOpen ? 320 : 24;
-  const notificationsRight = panelOpen ? 392 : 24;
   const hasLegendContent = Boolean(activeRaster || floodLayerActive);
   const googleRanges = selectedFloodForecast?.forecast_ranges || [];
   const googleThresholds = selectedFloodForecast?.thresholds || {};
@@ -2878,12 +2613,23 @@ export default function Home() {
         selectedFloodForecast?.issued_time || selectedFloodPoint?.issued_time || null
       )
     : [];
-  const activePrecipPalette = precipPaletteByKey(precipLegendSettings.paletteKey);
-  const precipTickLabels = precipLegendTicks(precipLegendSettings);
+  const resolvedPrecipSettings = (rasterStyle?.precipSettings || precipLegendSettings) as PrecipLegendSettings;
+  const activePrecipPalette = precipPaletteByKey(resolvedPrecipSettings.paletteKey);
+  const precipTickLabels = precipLegendTicks(resolvedPrecipSettings);
+  const navigationDataset = activeRaster?.dataset;
+  const navigationAsset = activeRaster?.assets[activeRaster.selectedIndex];
+  const navigationProductLabel = navigationDataset
+    ? displayDatasetName(navigationDataset)
+    : activeVectors.length > 0
+      ? "Vector monitoring"
+      : "Operational overview";
+  const navigationTimeLabel = navigationAsset?.time
+    ? formatInLebanonTime(navigationAsset.time, "Live workspace")
+    : "Live workspace";
 
   return (
     <div
-      className={`page ${initialUiReady ? "ready" : "booting"}${panelOpen ? " panel-open" : ""}`}
+      className={`page ${initialUiReady ? "ready" : "booting"}${sidebarOpen ? " sidebar-open" : ""}${panelOpen ? " panel-open" : ""}`}
       onMouseMove={(event) => {
         const rect = event.currentTarget.getBoundingClientRect();
         const x = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
@@ -2921,64 +2667,294 @@ export default function Home() {
         <>
           <header className="header">
             <div className="header-brand">
-              <span className="header-icon">CF</span>
-              <h1>Climate + Flood</h1>
+              <span className="header-icon" aria-hidden="true">C+</span>
+              <div className="header-title-group">
+                <h1>Climate + Flood</h1>
+                <span>Operational Intelligence</span>
+              </div>
             </div>
+            <nav className="command-nav" aria-label="Primary workspace navigation">
+              <button
+                type="button"
+                className={hazardMenuOpen ? "command-nav-item active product-command" : "command-nav-item product-command"}
+                aria-expanded={hazardMenuOpen}
+                aria-controls="hazard-navigation-menu"
+                onClick={() => setHazardMenuOpen((prev) => !prev)}
+              >
+                <span className="toolbar-glyph" aria-hidden="true">
+                  <svg viewBox="0 0 24 24"><path d="M4 4h6v6H4V4Zm10 0h6v6h-6V4ZM4 14h6v6H4v-6Zm10 0h6v6h-6v-6Z" /></svg>
+                </span>
+                <span className="command-nav-label">Products</span>
+                <span className="nav-chevron" aria-hidden="true">{hazardMenuOpen ? "-" : "+"}</span>
+              </button>
+              <button
+                type="button"
+                className={panelOpen ? "command-nav-item active" : "command-nav-item"}
+                onClick={() => setPanelOpen((prev) => !prev)}
+              >
+                <span className="toolbar-glyph" aria-hidden="true">
+                  <svg viewBox="0 0 24 24"><path d="M4 19V9m6 10V5m6 14v-7m4 7H2" /></svg>
+                </span>
+                <span className="command-nav-label">Analysis</span>
+              </button>
+            </nav>
+            <div className="navigation-context" title={`${navigationProductLabel} - ${navigationTimeLabel}`}>
+              <span className="navigation-context-kicker">Active workspace</span>
+              <strong>{navigationProductLabel}</strong>
+              <span className="navigation-context-time">{navigationTimeLabel}</span>
+            </div>
+            <nav className="map-command-nav" aria-label="Map display controls">
+              <button
+                type="button"
+                className={hybridLayerEnabled ? "map-command-item active" : "map-command-item"}
+                title={hybridLayerEnabled ? "Disable satellite overlay" : "Enable satellite overlay"}
+                onClick={() => setHybridLayerEnabled((prev) => !prev)}
+              >
+                <span className="toolbar-glyph" aria-hidden="true">
+                  <svg viewBox="0 0 24 24"><path d="M4 16.5 9 11l4 4 2-2 5 5M4 5h16v14H4V5Zm11 4h.01" /></svg>
+                </span>
+                <span>Satellite</span>
+              </button>
+              <button
+                type="button"
+                className={baseMap !== "carto" ? "map-command-item active" : "map-command-item"}
+                title={`Basemap: ${BASEMAP_LABELS[baseMap]} - click to cycle`}
+                onClick={() => setBaseMap((prev) => prev === "carto" ? "google-maps" : prev === "google-maps" ? "google-satellite" : "carto")}
+              >
+                <span className="toolbar-glyph" aria-hidden="true">
+                  <svg viewBox="0 0 24 24"><path d="M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18Zm-8.5-7h17M12 3c2 2.3 3 5.3 3 9s-1 6.7-3 9c-2-2.3-3-5.3-3-9s1-6.7 3-9Z" /></svg>
+                </span>
+                <span>{BASEMAP_LABELS[baseMap]}</span>
+              </button>
+              {hasLegendContent && (
+                <button
+                  type="button"
+                  className={legendOpen ? "map-command-item active" : "map-command-item"}
+                  title={legendOpen ? "Hide legend" : "Open legend"}
+                  onClick={() => setLegendOpen((prev) => !prev)}
+                >
+                  <span className="toolbar-glyph legend-glyph" aria-hidden="true"><i /><i /><i /></span>
+                  <span>Legend</span>
+                </button>
+              )}
+            </nav>
             <div className="header-status">
-              <span className={`status-dot ${apiStatus}`} title={`API: ${apiStatus}`} />
-              <span className={`status-dot ${wsStatus}`} title={`WS: ${wsStatus}`} />
+              <span className="system-status" title={`API: ${apiStatus}`}>
+                <span className={`status-dot ${apiStatus}`} />
+                API <strong>{apiStatus}</strong>
+              </span>
+              <span className="system-status" title={`Live updates: ${wsStatus}`}>
+                <span className={`status-dot ${wsStatus}`} />
+                Live <strong>{wsStatus}</strong>
+              </span>
             </div>
           </header>
 
-          <button
-            className="map-fab left"
-            title={sidebarOpen ? "Hide layers" : "Show layers"}
-            onClick={() => setSidebarOpen((prev) => !prev)}
-          >
-            {sidebarOpen ? "X" : "Menu"}
-          </button>
+          {hazardMenuOpen && (
+            <>
+              <button
+                type="button"
+                className="hazard-menu-scrim"
+                aria-label="Close product navigation"
+                onClick={() => setHazardMenuOpen(false)}
+              />
+              <section id="hazard-navigation-menu" className="hazard-navigation-menu" aria-label="Hazard product catalogue">
+                <div className="hazard-navigation-heading">
+                  <div>
+                    <span>Operational data catalogue</span>
+                    <strong>Select a hazard, then choose a source</strong>
+                  </div>
+                  <button type="button" onClick={() => setHazardMenuOpen(false)} aria-label="Close product catalogue">Close</button>
+                </div>
+                <div className="hazard-navigation-layout">
+                  <nav className="hazard-navigation-sections" aria-label="Hazard sections">
+                    {hazardNavigationItems.map((item) => (
+                      <button
+                        type="button"
+                        key={item.key}
+                        className={activeHazardNavigation === item.key ? "active" : ""}
+                        onClick={() => setActiveHazardNavigation(item.key)}
+                      >
+                        <span className={`hazard-section-mark hazard-section-${item.key}`} aria-hidden="true" />
+                        <span className="hazard-section-copy">
+                          <strong>{item.label}</strong>
+                          <small>{item.description}</small>
+                        </span>
+                        <span className="hazard-section-count">{hazardNavigationCounts[item.key]}</span>
+                      </button>
+                    ))}
+                  </nav>
+                  <div className="hazard-navigation-sources">
+                    <div className="hazard-source-heading">
+                      <div>
+                        <span>{hazardNavigationItems.find((item) => item.key === activeHazardNavigation)?.label}</span>
+                        <strong>{hazardNavigationSources.length} connected source{hazardNavigationSources.length === 1 ? "" : "s"}</strong>
+                      </div>
+                      <span className="hazard-source-instruction">Select to render on map</span>
+                    </div>
+                    {hazardNavigationSources.length > 0 ? (
+                      <div className="hazard-source-grid">
+                        {hazardNavigationSources.map(({ source, dataset, product, variable, isActive }) => (
+                          <button
+                            type="button"
+                            key={source.key}
+                            className={isActive ? "hazard-source-card active" : "hazard-source-card"}
+                            disabled={!dataset || !variable}
+                            onClick={() => {
+                              if (!dataset || !variable) return;
+                              if (dataset.data_type === "vector") {
+                                void toggleVector(dataset, variable);
+                              } else {
+                                void toggleRaster(dataset, variable);
+                              }
+                              setHazardMenuOpen(false);
+                            }}
+                          >
+                            <span className={`hazard-source-status hazard-source-status-${dataset?.category || "pending"}`} aria-hidden="true" />
+                            <span className="hazard-source-card-copy">
+                              <strong>{source.label}</strong>
+                              <small>{dataset?.provider || product?.provider || "Source pending"}</small>
+                              <span>{datasetLatestLabel(dataset)}</span>
+                            </span>
+                            <span className="hazard-source-action">{isActive ? "Hide" : dataset && variable ? "Show" : "Pending"}</span>
+                          </button>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="hazard-source-empty">
+                        <span aria-hidden="true">0</span>
+                        <div>
+                          <strong>No operational source connected yet</strong>
+                          <p>This hazard remains in the catalogue and will list sources here when its pipeline is available.</p>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </section>
+            </>
+          )}
+
           <button
             className="map-fab right"
             title={panelOpen ? "Hide panel" : "Show panel"}
             onClick={() => setPanelOpen((prev) => !prev)}
           >
-            {panelOpen ? "X" : "Panel"}
+            <span className="fab-symbol">A</span>
+            <span className="fab-label">{panelOpen ? "Close analysis" : "Analysis"}</span>
           </button>
-          <button
-            className={hybridLayerEnabled ? "map-fab hybrid active" : "map-fab hybrid"}
-            title={hybridLayerEnabled ? "Satellite overlay: on" : "Satellite imagery overlay"}
-            onClick={() => setHybridLayerEnabled((prev) => !prev)}
-          >
-            Sat
-          </button>
-          <button
-            className={baseMap !== "carto" ? "map-fab basemap active" : "map-fab basemap"}
-            title={`Basemap: ${BASEMAP_LABELS[baseMap]} - click to cycle`}
-            onClick={() => setBaseMap((prev) => prev === "carto" ? "google-maps" : prev === "google-maps" ? "google-satellite" : "carto")}
-          >
-            {BASEMAP_ICONS[baseMap]}
-          </button>
-          {hasLegendContent && (
-            <button
-              className={legendOpen ? "map-fab legend-toggle active" : "map-fab legend-toggle"}
-              title={legendOpen ? "Hide legend" : "Open legend"}
-              onClick={() => setLegendOpen((prev) => !prev)}
-            >
-              {legendOpen ? "Hide" : "Open"}
-            </button>
-          )}
         </>
       )}
 
       {initialUiReady && sidebarOpen && (
       <aside className="sidebar">
         <div className="section">
-          <h2>Layers</h2>
+          <div className="panel-heading">
+            <div>
+              <span className="panel-kicker">Data catalogue</span>
+              <h2>Operational layers</h2>
+            </div>
+            <span className="panel-count">{featuredDatasetButtons.filter(({ dataset, variable }) => dataset && variable).length} online</span>
+          </div>
+          <p className="panel-intro">Monitor observations, forecasts and hazard products from one workspace.</p>
+
+          <div className="source-domain-tabs" role="tablist" aria-label="Data source domain">
+            {[
+              { key: "all", label: "All", code: "00" },
+              { key: "observed", label: "Observations", code: "OB" },
+              { key: "forecast", label: "Forecasts", code: "FC" },
+              { key: "reanalysis", label: "Reanalysis", code: "RA" },
+              { key: "hazards", label: "Hazards", code: "HZ" },
+            ].map((view) => (
+              <button
+                key={view.key}
+                type="button"
+                role="tab"
+                aria-selected={sourceCatalogueView === view.key}
+                className={sourceCatalogueView === view.key ? "source-domain-tab active" : "source-domain-tab"}
+                onClick={() => setSourceCatalogueView(view.key)}
+              >
+                <span>{view.code}</span>
+                {view.label}
+              </button>
+            ))}
+          </div>
+
+          <label className="source-search">
+            <span className="source-search-mark" aria-hidden="true" />
+            <input
+              type="search"
+              value={sourceSearch}
+              placeholder="Search source or provider"
+              aria-label="Search source or provider"
+              onChange={(event) => setSourceSearch(event.target.value)}
+            />
+            {sourceSearch && (
+              <button type="button" aria-label="Clear source search" onClick={() => setSourceSearch("")}>Clear</button>
+            )}
+          </label>
+
+          <div className="category active-layer-stack">
+            <button className="section-collapse-btn" onClick={() => toggleSection("active-layers")}>
+              <span><span className="section-index">01</span> Layer list</span>
+              <span className="active-layer-count">{(activeRaster ? 1 : 0) + activeVectors.length}</span>
+              <span className="chevron">{collapsedSections["active-layers"] ? "+" : "-"}</span>
+            </button>
+            {!collapsedSections["active-layers"] && (
+              <div className="active-layer-list">
+                {!activeRaster && activeVectors.length === 0 && (
+                  <div className="active-layer-empty">
+                    <span className="empty-layer-glyph" aria-hidden="true" />
+                    <div>
+                      <strong>No layers loaded</strong>
+                      <span>Select a source below to add it to the map.</span>
+                    </div>
+                  </div>
+                )}
+                {activeRaster && (
+                  <button
+                    type="button"
+                    className="active-layer-item"
+                    onClick={() => void toggleRaster(activeRaster.dataset, activeRaster.variable)}
+                    title="Hide raster layer"
+                  >
+                    <span className="layer-grip" aria-hidden="true">::</span>
+                    <span className={`active-layer-kind layer-accent-${activeRaster.dataset.category}`}>R</span>
+                    <span className="active-layer-copy">
+                      <strong>{displayDatasetName(activeRaster.dataset)}</strong>
+                      <span>{displayVariableName(activeRaster.dataset, activeRaster.variable)}</span>
+                    </span>
+                    <span className="layer-visibility on">On</span>
+                  </button>
+                )}
+                {activeVectors.map((item) => (
+                  <button
+                    key={item.key}
+                    type="button"
+                    className="active-layer-item"
+                    onClick={() => void toggleVector(item.dataset, item.variable)}
+                    title="Hide vector layer"
+                  >
+                    <span className="layer-grip" aria-hidden="true">::</span>
+                    <span className={`active-layer-kind layer-accent-${item.dataset.category}`}>V</span>
+                    <span className="active-layer-copy">
+                      <strong>{displayDatasetName(item.dataset)}</strong>
+                      <span>{displayVariableName(item.dataset, item.variable)}</span>
+                    </span>
+                    <span className="layer-visibility on">On</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
           <div className="category">
             <button className="section-collapse-btn" onClick={() => toggleSection("sources")}>
-              <span>Sources</span><span className="chevron">{collapsedSections["sources"] ? ">" : "v"}</span>
+              <span><span className="section-index">02</span> Source catalogue</span>
+              <span className="source-result-count">{visibleFeaturedDatasetButtons.length}</span>
+              <span className="chevron">{collapsedSections["sources"] ? "+" : "-"}</span>
             </button>
-            {!collapsedSections["sources"] && featuredDatasetButtons.map(({ source, dataset, product, variable, isActive }) => (
+            {!collapsedSections["sources"] && visibleFeaturedDatasetButtons.map(({ source, dataset, product, variable, isActive }) => (
               <button
                 key={source.key}
                 className={isActive ? "layer-button active" : "layer-button"}
@@ -2992,6 +2968,7 @@ export default function Home() {
                   }
                 }}
               >
+                <span className={`layer-accent layer-accent-${dataset?.category || "pending"}`} aria-hidden="true" />
                 <div className="layer-button-main">
                   <div className="layer-button-top">
                     <span>{source.label}</span>
@@ -3011,12 +2988,15 @@ export default function Home() {
                 </span>
               </button>
             ))}
+            {!collapsedSections["sources"] && visibleFeaturedDatasetButtons.length === 0 && (
+              <div className="source-no-results">No sources match this domain and search.</div>
+            )}
           </div>
           {architectureBlueprint && (
             <div className="category">
               <button className="section-collapse-btn" onClick={() => toggleSection("architecture")}>
-                <span>Architecture</span>
-                <span className="chevron">{collapsedSections["architecture"] ? ">" : "v"}</span>
+                <span><span className="section-index">03</span> System architecture</span>
+                <span className="chevron">{collapsedSections["architecture"] ? "+" : "-"}</span>
               </button>
               {!collapsedSections["architecture"] && (
                 <div className="dataset architecture-card">
@@ -3028,6 +3008,20 @@ export default function Home() {
                     <span className="meta">Raw products: {productSummary.raw}</span>
                     <span className="meta">Derived products: {productSummary.derived}</span>
                   </div>
+                  <div className="v1-readiness">
+                    <div className="architecture-layer-title">V1 source readiness</div>
+                    {v1SourceProducts.map((product) => (
+                      <div className="v1-readiness-row" key={product.product_key}>
+                        <span className="v1-product-copy">
+                          <strong>{product.catalog_name || product.name}</strong>
+                          <small>{product.product_code || product.provider}</small>
+                        </span>
+                        <span className={`pipeline-state pipeline-state-${product.pipeline_status || "planned"}`}>
+                          {(product.pipeline_status || "planned").replaceAll("_", " ")}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
                   {architectureBlueprint.layers.map((layer) => (
                     <div key={layer.name} className="architecture-layer">
                       <div className="architecture-layer-title">{layer.name}</div>
@@ -3038,11 +3032,11 @@ export default function Home() {
               )}
             </div>
           )}
-          {Object.entries(datasetsByCategory).map(([category, items]) => (
+          {Object.entries(visibleDatasetsByCategory).map(([category, items]) => (
             <div key={category} className="category">
               <button className="section-collapse-btn" onClick={() => toggleSection(`cat-${category}`)}>
                 <span>{categoryLabels[category] || category}</span>
-                <span className="chevron">{collapsedSections[`cat-${category}`] ? ">" : "v"}</span>
+                <span className="chevron">{collapsedSections[`cat-${category}`] ? "+" : "-"}</span>
               </button>
               {!collapsedSections[`cat-${category}`] && items.map((dataset) => (
                 <div key={dataset.id} className="dataset">
@@ -3093,8 +3087,15 @@ export default function Home() {
       {initialUiReady && panelOpen && (
       <section className="panel">
         <div className="section">
+          <div className="panel-heading inspector-heading">
+            <div>
+              <span className="panel-kicker">Workspace</span>
+              <h2>Analysis inspector</h2>
+            </div>
+            <span className={activeRaster ? "workspace-state active" : "workspace-state"}>{activeRaster ? "Layer active" : "Standby"}</span>
+          </div>
           <button className="section-collapse-btn section-h2" onClick={() => toggleSection("raster")}>
-            <span>Active Raster</span><span className="chevron">{collapsedSections["raster"] ? ">" : "v"}</span>
+            <span><span className="section-index">01</span> Active raster</span><span className="chevron">{collapsedSections["raster"] ? "+" : "-"}</span>
           </button>
           {activeRaster && !collapsedSections["raster"] ? (
             <>
@@ -3266,80 +3267,19 @@ export default function Home() {
                       </div>
                     </div>
                   )}
+                  {activeRasterProduct?.portrayal && (
+                    <div className="active-info-box">
+                      <div className="active-info-title">Product portrayal</div>
+                      <div className="active-info-text">
+                        {activeRasterProduct.portrayal.layer_type} · {activeRasterProduct.portrayal.legend_type}
+                      </div>
+                      <div className="active-info-text">
+                        Applied automatically from the product definition; {activeRasterProduct.portrayal.interpolation || "native"} interpolation.
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
-              <div className="render-control">
-                <div className="cumulative-header">
-                  <label>Render mode</label>
-                  <span className="meta">
-                    {rasterViewMode === "native"
-                      ? "Source grid"
-                      : rasterViewMode === "smooth"
-                        ? "Smoothed"
-                        : rasterViewMode === "surface"
-                          ? "Enhanced surface"
-                          : rasterViewMode === "zones"
-                            ? "Merged zones"
-                            : "Filled contours"}
-                  </span>
-                </div>
-                <div className="cumulative-mode-row">
-                  <button
-                    type="button"
-                    className={rasterViewMode === "native" ? "cumulative-chip active" : "cumulative-chip"}
-                    onClick={() => setRasterViewMode("native")}
-                    title="Show the raster exactly on its source grid"
-                  >
-                    Native
-                  </button>
-                  <button
-                    type="button"
-                    className={rasterViewMode === "smooth" ? "cumulative-chip active" : "cumulative-chip"}
-                    onClick={() => setRasterViewMode("smooth")}
-                    title="Soften coarse raster edges"
-                  >
-                    Smooth
-                  </button>
-                  <button
-                    type="button"
-                    className={rasterViewMode === "surface" ? "cumulative-chip active" : "cumulative-chip"}
-                    onClick={() => setRasterViewMode("surface")}
-                    title="Use stronger smoothing and clearer color separation"
-                    >
-                    Surface
-                  </button>
-                  <button
-                    type="button"
-                    className={rasterViewMode === "zones" ? "cumulative-chip active" : "cumulative-chip"}
-                    onClick={() => setRasterViewMode("zones")}
-                    title="Merge active cells into filled zones for sparse products"
-                  >
-                    Zones
-                  </button>
-                  <button
-                    type="button"
-                    className={rasterViewMode === "contour" ? "cumulative-chip active" : "cumulative-chip"}
-                    onClick={() => setRasterViewMode("contour")}
-                    title="Render soft filled contours with class isolines"
-                  >
-                    Contour
-                  </button>
-                </div>
-                <div className="meta">{rasterViewModeNote(rasterViewMode)}</div>
-                {(rasterViewMode === "zones" || rasterViewMode === "contour") && zonesLoading && (
-                  <div className="meta">Building zones overlay...</div>
-                )}
-                {(rasterViewMode === "zones" || rasterViewMode === "contour") && !zonesLoading && zonesError && (
-                  <div className="cumulative-error">{zonesError}</div>
-                )}
-                {(rasterViewMode === "zones" || rasterViewMode === "contour") && !zonesLoading && zonesOverlay && (
-                  <div className="cumulative-summary">
-                    <div className="meta">Threshold: {zonesOverlay.threshold}</div>
-                    <div className="meta">Classes: {Math.max(0, (zonesOverlay.class_breaks?.length ?? 0) - 1)}</div>
-                    <div className="meta">Merged zones: {zonesOverlay.feature_count}</div>
-                  </div>
-                )}
-              </div>
               <div className="opacity-control">
                 <div className="opacity-header">
                   <label>Opacity</label>
@@ -3591,7 +3531,6 @@ export default function Home() {
       {initialUiReady && activeRaster && legendOpen && (
         <div
           className={isUnifiedPrecipLegend(rasterStyle) ? "legend legend-precip-card" : "legend"}
-          style={{ left: legendLeft }}
         >
           <button className="legend-close" title="Hide legend" onClick={() => setLegendOpen(false)}>X</button>
           <div className="legend-title">{legendTitle(activeRaster, rasterStyle)}</div>
@@ -3627,18 +3566,18 @@ export default function Home() {
                     </span>
                   ))}
                   <span className="legend-cap-range legend-cap-range-precip" style={{ left: `92%` }}>
-                    {precipLegendSettings.max} to 1000
+                    {resolvedPrecipSettings.max} to 1000
                   </span>
                 </div>
               </div>
               <div className="legend-precip-summary">
                 <div className="legend-precip-stat">
                   <span className="legend-precip-stat-label">Min</span>
-                  <strong>{precipLegendSettings.min} mm</strong>
+                  <strong>{resolvedPrecipSettings.min} mm</strong>
                 </div>
                 <div className="legend-precip-stat">
                   <span className="legend-precip-stat-label">Max</span>
-                  <strong>{precipLegendSettings.max} mm</strong>
+                  <strong>{resolvedPrecipSettings.max} mm</strong>
                 </div>
               </div>
               <div className="legend-precip-controls">
@@ -3647,16 +3586,17 @@ export default function Home() {
                   <input
                     type="number"
                     min={0}
-                    max={Math.max(0, precipLegendSettings.max - 1)}
+                    max={Math.max(0, resolvedPrecipSettings.max - 1)}
                     step={1}
-                    value={precipLegendSettings.min}
+                    value={resolvedPrecipSettings.min}
                     onChange={(event) => {
                       const next = Number(event.target.value);
                       if (!Number.isFinite(next)) return;
-                      setPrecipLegendSettings((prev) => ({
-                        ...prev,
-                        min: Math.max(0, Math.min(next, prev.max - 1)),
-                      }));
+                      setPrecipLegendSettings({
+                        ...resolvedPrecipSettings,
+                        min: Math.max(0, Math.min(next, resolvedPrecipSettings.max - 1)),
+                        auto: false,
+                      });
                     }}
                   />
                 </div>
@@ -3664,17 +3604,18 @@ export default function Home() {
                   <label className="legend-precip-control-label">Max (mm)</label>
                   <input
                     type="number"
-                    min={Math.min(PRECIP_CAP_MAX, precipLegendSettings.min + 1)}
+                    min={Math.min(PRECIP_CAP_MAX, resolvedPrecipSettings.min + 1)}
                     max={PRECIP_CAP_MAX}
                     step={1}
-                    value={precipLegendSettings.max}
+                    value={resolvedPrecipSettings.max}
                     onChange={(event) => {
                       const next = Number(event.target.value);
                       if (!Number.isFinite(next)) return;
-                      setPrecipLegendSettings((prev) => ({
-                        ...prev,
-                        max: Math.max(prev.min + 1, Math.min(next, PRECIP_CAP_MAX)),
-                      }));
+                      setPrecipLegendSettings({
+                        ...resolvedPrecipSettings,
+                        max: Math.max(resolvedPrecipSettings.min + 1, Math.min(next, PRECIP_CAP_MAX)),
+                        auto: false,
+                      });
                     }}
                   />
                 </div>
@@ -3688,10 +3629,11 @@ export default function Home() {
                       type="button"
                       className={preset.key === activePrecipPalette.key ? "legend-preset active" : "legend-preset"}
                       onClick={() =>
-                        setPrecipLegendSettings((prev) => ({
-                          ...prev,
+                        setPrecipLegendSettings({
+                          ...resolvedPrecipSettings,
                           paletteKey: preset.key,
-                        }))
+                          auto: false,
+                        })
                       }
                       title={preset.label}
                     >
@@ -3713,10 +3655,11 @@ export default function Home() {
                       min: PRECIP_DEFAULT_MIN,
                       max: PRECIP_DEFAULT_MAX,
                       paletteKey: PRECIP_PALETTE_PRESETS[0].key,
+                      auto: true,
                     })
                   }
                 >
-                  Reset palette
+                  Use automatic product style
                 </button>
               </div>
             </>
@@ -3754,7 +3697,7 @@ export default function Home() {
       )}
 
       {initialUiReady && floodLayerActive && legendOpen && (
-        <div className="legend" style={{ left: legendLeft, bottom: activeRaster ? 170 : 24 }}>
+        <div className={activeRaster ? "legend legend-flood legend-stacked" : "legend legend-flood"}>
           <button className="legend-close" title="Hide legend" onClick={() => setLegendOpen(false)}>X</button>
           <div className="legend-title">Flood Guide</div>
           <div className="meta" style={{ color: "#7f0000" }}>* Extreme</div>
@@ -3768,7 +3711,7 @@ export default function Home() {
       )}
 
       {initialUiReady && (
-        <div className="notifications" style={{ right: notificationsRight }}>
+        <div className="notifications">
           <div className="legend-title">Realtime</div>
           {notifications.length === 0 && <div className="hint">No updates yet.</div>}
           {notifications.map((note, index) => (
@@ -3782,7 +3725,7 @@ export default function Home() {
       <div ref={mapContainerRef} className="map" style={{ opacity: mapReady ? 1 : 0 }} />
 
       {initialUiReady && selectedFloodPoint && (
-        <aside className="river-card river-card-google">
+        <aside className={sidebarOpen ? "river-card river-card-google sidebar-offset" : "river-card river-card-google"}>
           <div className="river-card-head">
             <div>
               <h3>
