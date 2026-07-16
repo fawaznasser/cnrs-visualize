@@ -9,6 +9,7 @@ docker compose -f infra/docker-compose.yml up --build
 Open:
 - App: http://localhost:8080
 - API health: http://localhost:8080/api/health
+- Firewatch Lebanon microservice: http://localhost:4174
 - TiTiler: http://localhost:8080/titiler
 - Vector tiles: http://localhost:8080/tiles
 - Product registry: http://localhost:8080/api/products
@@ -26,6 +27,19 @@ Default users (from `APP_USERS`):
 - admin / admin (role: admin)
 - analyst / analyst (role: analyst)
 - viewer / viewer (role: viewer)
+
+## Firewatch Lebanon microservice
+
+The Firewatch Lebanon app lives in `services/firewatch-lebanon` as an independent Node/Vite/Express microservice.
+
+Docker Compose starts it on `http://localhost:4174` with demo-safe defaults:
+
+- `FIREWATCH_APP_LOGIN_USER=firewatch`
+- `FIREWATCH_APP_LOGIN_PASSWORD=firewatch`
+- `FIREWATCH_FIRMS_MAP_KEY=` empty, so NASA FIRMS data is disabled and the app can fall back to demo/MTG data
+
+Set those variables in your shell or root `.env` before running Compose to use real credentials and a FIRMS map key.
+Set `FIREWATCH_HTTP_PORT` if you want to publish it on a different host port.
 
 ## Batch ingestion (cron-style)
 

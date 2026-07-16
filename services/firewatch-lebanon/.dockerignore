@@ -1,0 +1,6 @@
+.env
+.local-certs
+dist
+node_modules
+*.log
+tsconfig.tsbuildinfo

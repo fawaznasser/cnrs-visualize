@@ -537,6 +537,32 @@ services:
       timeout: 5s
       retries: 5
 
+  firewatch_lebanon:
+    build: ../services/firewatch-lebanon
+    environment:
+      HOST: 0.0.0.0
+      PORT: "4173"
+      FIRMS_MAP_KEY: ${FIREWATCH_FIRMS_MAP_KEY:-}
+      APP_LOGIN_USER: ${FIREWATCH_APP_LOGIN_USER:-firewatch}
+      APP_LOGIN_PASSWORD: ${FIREWATCH_APP_LOGIN_PASSWORD:-firewatch}
+      APP_SESSION_HOURS: ${FIREWATCH_APP_SESSION_HOURS:-12}
+      CALORIS_MTG_BRIDGE: ${FIREWATCH_CALORIS_MTG_BRIDGE:-true}
+      CALORIS_BASE_URL: ${FIREWATCH_CALORIS_BASE_URL:-https://forefire.univ-corse.fr/calormap/}
+      CALORIS_TIMEOUT_MS: ${FIREWATCH_CALORIS_TIMEOUT_MS:-90000}
+      CALORIS_INDEX_TIMEOUT_MS: ${FIREWATCH_CALORIS_INDEX_TIMEOUT_MS:-60000}
+      CALORIS_REQUEST_TIMEOUT_MS: ${FIREWATCH_CALORIS_REQUEST_TIMEOUT_MS:-15000}
+      CALORIS_STALE_MS: ${FIREWATCH_CALORIS_STALE_MS:-600000}
+      FIRE_BBOX: ${FIREWATCH_BBOX:-34.75,32.75,36.75,34.75}
+      FIRMS_CACHE_MS: ${FIREWATCH_FIRMS_CACHE_MS:-240000}
+      FIRMS_TIMEOUT_MS: ${FIREWATCH_FIRMS_TIMEOUT_MS:-45000}
+    ports:
+      - "${FIREWATCH_HTTP_PORT:-4174}:4173"
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://localhost:4173/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
   nginx:
     image: nginx:1.25-alpine
     depends_on:
