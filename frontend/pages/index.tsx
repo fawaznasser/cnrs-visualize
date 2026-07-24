@@ -34,6 +34,9 @@ type Asset = {
   asset_type: string;
   time: string | null;
   uri: string;
+  checksum?: string | null;
+  model_run_time?: string | null;
+  lead_time_hours?: number | null;
 };
 
 type CumulativeDirection = "past" | "future";
@@ -55,8 +58,10 @@ type CumulativeRaster = {
 type RasterSelection = {
   dataset: Dataset;
   variable: Variable;
+  sourceAssets: Asset[];
   assets: Asset[];
   selectedIndex: number;
+  selectedRunTime: string | null;
 };
 
 type VectorLayer = {
@@ -119,6 +124,62 @@ type ProductDefinition = {
   spatial_resolution?: string;
   source_url?: string;
   hazards?: string[];
+};
+
+type FireProductOperational = {
+  key: string;
+  title: string;
+  dataset_name: string;
+  provider: string;
+  authority: string;
+  product_type: string;
+  processing_version: string;
+  cadence: string;
+  configuration_checksum: string;
+  available: boolean;
+  latest_run?: {
+    run_id: string;
+    model_run_time: string;
+    execution_mode: string;
+    status: string;
+    processing_version: string;
+    completed_at?: string | null;
+    output_count: number;
+    quality_status: "green" | "yellow" | "red" | "grey";
+    error_category?: string | null;
+    error_message?: string | null;
+  } | null;
+  catalog?: {
+    id: string;
+    min_time?: string | null;
+    max_time?: string | null;
+    updated_at?: string | null;
+    asset_count: number;
+  } | null;
+};
+
+type StaticLegendClass = {
+  label: string;
+  color: string;
+  values: string[];
+};
+
+type WildfireStaticLayer = {
+  key: string;
+  title: string;
+  provider: string;
+  service_url: string;
+  tile_url: string;
+  item_id: string;
+  extent: [number, number, number, number];
+  min_zoom: number;
+  max_zoom: number;
+  legend: StaticLegendClass[];
+  usage: string;
+  model_ready: boolean;
+  license: string | null;
+  source_page: string;
+  notes: string;
 };
 
 type HazardNavigationKey =
@@ -231,6 +292,38 @@ const LEBANON_DATE_TIME_FORMATTER = new Intl.DateTimeFormat("en-GB", {
   minute: "2-digit",
   second: "2-digit",
 });
+type RasterClockZone = "lebanon" | "utc";
+const RASTER_CLOCK_TIMEZONES: Record<RasterClockZone, string> = {
+  lebanon: LEBANON_TIMEZONE,
+  utc: "UTC",
+};
+const RASTER_CLOCK_FORMATTERS: Record<RasterClockZone, Intl.DateTimeFormat> = {
+  lebanon: new Intl.DateTimeFormat("en-CA", {
+    timeZone: LEBANON_TIMEZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  }),
+  utc: new Intl.DateTimeFormat("en-CA", {
+    timeZone: "UTC",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  }),
+};
+const CALENDAR_MONTH_FORMATTER = new Intl.DateTimeFormat("en-GB", {
+  timeZone: "UTC",
+  month: "long",
+  year: "numeric",
+});
 const MIDDLE_EAST_BOUNDS: [[number, number], [number, number]] = [
   [25.0, 10.0],
   [65.0, 43.0],
@@ -278,6 +371,7 @@ const sourceOwnerCadence: Record<string, string> = {
   modis: "product dependent",
   viirs: "every 8 days",
   acmad: "every 10 days",
+  "risico-cima-ippf": "hourly synchronization after CIMA publication",
 };
 
 function parseStyle(style: any) {
@@ -336,6 +430,35 @@ function productPipelineLabel(product: ProductDefinition | undefined) {
   return product.pipeline_type;
 }
 
+function risicoAuthority(
+  dataset: Dataset | undefined,
+  product: ProductDefinition | undefined
+): { kind: "authoritative" | "research"; label: string; detail: string } | null {
+  if (!dataset?.name.toLowerCase().includes("risico")) return null;
+  if (dataset.name === "RISICO Lebanon Operational Fireline Intensity - PPF") {
+    return {
+      kind: "authoritative",
+      label: "Authoritative · CIMA DDS",
+      detail:
+        "Authoritative RISICOLIBANO IPPF numeric coverage from CIMA DDS. Use this product for DEWETRA-equivalent fireline intensity.",
+    };
+  }
+  if (dataset.name === "RISICO LIBANO AGGR") {
+    return {
+      kind: "research",
+      label: "Independent · CIMA-derived",
+      detail:
+        "Independent daily persistence aggregate computed from authoritative CIMA IPPF slices. It is not the restricted myDEWETRA aggregate layer.",
+    };
+  }
+  return {
+    kind: "research",
+    label: product?.pipeline_type === "derived" ? "Independent · local model" : "Research product",
+    detail:
+      "Local research reconstruction. Its fuel map, weather forcing and model state differ from the operational CIMA chain, so its values are not expected to reproduce DEWETRA.",
+  };
+}
+
 function sourceStatusLabel(dataset: Dataset | undefined, variable: Variable | undefined, isActive: boolean) {
   if (!dataset || !variable) return "Pending";
   return isActive ? "Hide" : "Show";
@@ -373,6 +496,15 @@ function displayDatasetName(dataset: Dataset | undefined) {
   if (!dataset) return "";
   if (dataset.name === "GSMaP Precipitation") {
     return "GSMaP 24h Accumulation";
+  }
+  if (dataset.name === "RISICO Lebanon Operational Fireline Intensity - PPF") {
+    return "RISICO LIBANO";
+  }
+  if (dataset.name === "RISICO Local Potential Fireline Intensity") {
+    return "RISICOLEBANON";
+  }
+  if (dataset.name === "RISICO Lebanon Daily Persistent FLI") {
+    return "RISICOLEBANON_AGGR (2024)";
   }
   return dataset.name;
 }
@@ -807,6 +939,33 @@ function toExactLegendGradient(colorMap: TitilerColorMap | null | undefined) {
   return `linear-gradient(90deg, ${stops.join(", ")})`;
 }
 
+function toIntervalLegendGradient(colorMap: TitilerIntervalColorMap | null | undefined) {
+  if (!Array.isArray(colorMap) || colorMap.length === 0) return null;
+  const entries = colorMap
+    .filter((entry) =>
+      Array.isArray(entry) &&
+      Array.isArray(entry[0]) &&
+      entry[0].length === 2 &&
+      Array.isArray(entry[1]) &&
+      entry[1].length === 4
+    )
+    .sort((a, b) => a[0][0] - b[0][0]);
+  if (entries.length === 0) return null;
+
+  const min = entries[0][0][0];
+  const max = entries[entries.length - 1][0][1];
+  if (!Number.isFinite(min) || !Number.isFinite(max) || max <= min) return null;
+  const stops: string[] = [];
+  entries.forEach(([[lower, upper], rgba]) => {
+    const color = `rgba(${rgba[0]}, ${rgba[1]}, ${rgba[2]}, ${Math.max(0, Math.min(1, rgba[3] / 255)).toFixed(3)})`;
+    stops.push(
+      `${color} ${(((lower - min) / (max - min)) * 100).toFixed(4)}%`,
+      `${color} ${(((upper - min) / (max - min)) * 100).toFixed(4)}%`
+    );
+  });
+  return `linear-gradient(90deg, ${stops.join(", ")})`;
+}
+
 function toSteppedLegendGradient(colorMap: TitilerColorMap, breaks: number[]) {
   const maxBreak = breaks[breaks.length - 1];
   if (!maxBreak) return null;
@@ -847,6 +1006,10 @@ function legendGradient(style: any, exactGradient?: string | null) {
     }
     return paletteGradient;
   }
+  if (Array.isArray(style?.colormap)) {
+    return toIntervalLegendGradient(style.colormap as TitilerIntervalColorMap) ||
+      "linear-gradient(90deg, #00ffff, #00ff00, #ffff00, #ff9900, #ff0000, #ff00ff, #800080)";
+  }
   switch (style?.colormap) {
     case "blues":
       return "linear-gradient(90deg, #f7fbff 0%, #c6dbef 35%, #6baed6 65%, #2171b5 100%)";
@@ -863,7 +1026,7 @@ function legendGradient(style: any, exactGradient?: string | null) {
   }
 }
 
-function legendTicks(style: any) {
+function legendTicks(style: any): string[] {
   if (isUnifiedPrecipLegend(style)) {
         const settings = style?.precipSettings || {
           min: PRECIP_DEFAULT_MIN,
@@ -873,6 +1036,9 @@ function legendTicks(style: any) {
         };
         return [...precipLegendTicks(settings).map((value) => String(value)), String(PRECIP_CAP_MAX)];
     }
+  if (Array.isArray(style?.class_breaks) && style.class_breaks.length > 1) {
+    return style.class_breaks.map((value: number | string) => String(value));
+  }
   const min = Number(style?.rescale?.[0] ?? 0);
   const max = Number(style?.rescale?.[1] ?? 100);
   if (!Number.isFinite(min) || !Number.isFinite(max) || max <= min) {
@@ -908,6 +1074,9 @@ function legendSubtitle(selection: RasterSelection | null, style: any, cumulativ
     }
     return base;
   }
+  if (style?.legendMode === "risico-classified") {
+    return "Shared RISICO classes - non-burnable land is 0; permanent water is transparent";
+  }
   return "";
 }
 
@@ -919,7 +1088,7 @@ function legendHint(selection: RasterSelection | null) {
   return "";
 }
 
-function legendInterpretation(style: any, selection: RasterSelection | null) {
+function legendInterpretation(style: any, selection: RasterSelection | null): string[] {
   if (!selection) return [];
   if (isUnifiedPrecipLegend(style)) {
       const max = Number(style?.precipSettings?.max ?? PRECIP_DEFAULT_MAX);
@@ -928,6 +1097,16 @@ function legendInterpretation(style: any, selection: RasterSelection | null) {
         `Product-calibrated detail: 0 to ${max} mm`,
         `${max}+ uses the highest-intensity color`,
       ];
+  }
+  if (
+    Array.isArray(style?.class_breaks) &&
+    Array.isArray(style?.class_labels) &&
+    style.class_breaks.length === style.class_labels.length
+  ) {
+    return style.class_labels.map((label: string, index: number) => {
+      const next = style.class_breaks[index + 1];
+      return next === undefined ? label : `${label} to ${next} ${displayVariableUnits(selection.dataset, selection.variable)}`;
+    });
   }
   const min = Number(style?.rescale?.[0] ?? 0);
   const max = Number(style?.rescale?.[1] ?? 100);
@@ -961,7 +1140,17 @@ function formatDateTime(value: string | null | undefined) {
 }
 
 function constrainRasterAssets(assets: Asset[]) {
-  const sorted = [...assets].sort((a, b) => {
+  const latestRunByValidTime = new Map<string, Asset>();
+  assets.forEach((asset) => {
+    const key = asset.time || asset.id;
+    const current = latestRunByValidTime.get(key);
+    const assetRun = asset.model_run_time ? new Date(asset.model_run_time).getTime() : -Infinity;
+    const currentRun = current?.model_run_time ? new Date(current.model_run_time).getTime() : -Infinity;
+    if (!current || assetRun > currentRun) {
+      latestRunByValidTime.set(key, asset);
+    }
+  });
+  const sorted = [...latestRunByValidTime.values()].sort((a, b) => {
     if (!a.time || !b.time) return 0;
     return new Date(a.time).getTime() - new Date(b.time).getTime();
   });
@@ -999,6 +1188,372 @@ function constrainRasterAssets(assets: Asset[]) {
         : Math.max(visibleAssets.length - 1, 0);
 
   return { assets: visibleAssets, selectedIndex };
+}
+
+type RasterClockParts = {
+  year: string;
+  month: string;
+  day: string;
+  hour: string;
+  minute: string;
+  second: string;
+  dateKey: string;
+  timeKey: string;
+  secondsOfDay: number;
+};
+
+function rasterClockParts(
+  value: string | null | undefined,
+  zone: RasterClockZone
+): RasterClockParts | null {
+  if (!value) return null;
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  const values: Record<string, string> = {};
+  RASTER_CLOCK_FORMATTERS[zone].formatToParts(date).forEach((part) => {
+    if (part.type !== "literal") values[part.type] = part.value;
+  });
+  const year = values.year;
+  const month = values.month;
+  const day = values.day;
+  const hour = values.hour;
+  const minute = values.minute;
+  const second = values.second;
+  if (!year || !month || !day || !hour || !minute || !second) return null;
+  return {
+    year,
+    month,
+    day,
+    hour,
+    minute,
+    second,
+    dateKey: `${year}-${month}-${day}`,
+    timeKey: `${hour}:${minute}:${second}`,
+    secondsOfDay: Number(hour) * 3600 + Number(minute) * 60 + Number(second),
+  };
+}
+
+function formatRasterClock(
+  value: string | null | undefined,
+  zone: RasterClockZone,
+  emptyValue = "-"
+) {
+  const parts = rasterClockParts(value, zone);
+  if (!parts) return emptyValue;
+  const suffix = zone === "utc" ? "UTC" : "Lebanon";
+  return `${parts.day}/${parts.month}/${parts.year} ${parts.timeKey} ${suffix}`;
+}
+
+function calendarMonthKey(value: string) {
+  return value.slice(0, 7);
+}
+
+function shiftCalendarMonth(monthKey: string, offset: number) {
+  const [year, month] = monthKey.split("-").map(Number);
+  const shifted = new Date(Date.UTC(year, month - 1 + offset, 1));
+  return `${shifted.getUTCFullYear()}-${String(shifted.getUTCMonth() + 1).padStart(2, "0")}`;
+}
+
+function calendarMonthLabel(monthKey: string) {
+  const [year, month] = monthKey.split("-").map(Number);
+  return CALENDAR_MONTH_FORMATTER.format(new Date(Date.UTC(year, month - 1, 1)));
+}
+
+function calendarCells(monthKey: string) {
+  const [year, month] = monthKey.split("-").map(Number);
+  const firstDay = new Date(Date.UTC(year, month - 1, 1));
+  const mondayOffset = (firstDay.getUTCDay() + 6) % 7;
+  const start = new Date(Date.UTC(year, month - 1, 1 - mondayOffset));
+  return Array.from({ length: 42 }, (_, index) => {
+    const date = new Date(start.getTime() + index * 24 * 60 * 60 * 1000);
+    const dateKey = [
+      date.getUTCFullYear(),
+      String(date.getUTCMonth() + 1).padStart(2, "0"),
+      String(date.getUTCDate()).padStart(2, "0"),
+    ].join("-");
+    return {
+      dateKey,
+      day: date.getUTCDate(),
+      inCurrentMonth: date.getUTCMonth() === month - 1,
+    };
+  });
+}
+
+function nearestAssetIndex(assets: Asset[], targetMs: number) {
+  return assets.reduce((bestIndex, asset, index) => {
+    const assetMs = asset.time ? new Date(asset.time).getTime() : NaN;
+    if (!Number.isFinite(assetMs)) return bestIndex;
+    if (bestIndex < 0) return index;
+    const bestMs = assets[bestIndex]?.time
+      ? new Date(assets[bestIndex].time as string).getTime()
+      : NaN;
+    return Math.abs(assetMs - targetMs) < Math.abs(bestMs - targetMs)
+      ? index
+      : bestIndex;
+  }, -1);
+}
+
+function PreciseRasterCalendar({
+  selection,
+  onSelectIndex,
+  onSelectRun,
+}: {
+  selection: RasterSelection;
+  onSelectIndex: (index: number) => void;
+  onSelectRun: (runTime: string | null) => void;
+}) {
+  const [zone, setZone] = useState<RasterClockZone>("lebanon");
+  const [calendarOpen, setCalendarOpen] = useState(true);
+  const selectedAsset = selection.assets[selection.selectedIndex] || null;
+  const selectedParts = rasterClockParts(selectedAsset?.time, zone);
+  const todayParts = rasterClockParts(new Date().toISOString(), zone);
+  const fallbackMonth =
+    selectedParts?.dateKey.slice(0, 7) ||
+    todayParts?.dateKey.slice(0, 7) ||
+    new Date().toISOString().slice(0, 7);
+  const [visibleMonth, setVisibleMonth] = useState(fallbackMonth);
+
+  const timedAssets = useMemo(
+    () =>
+      selection.assets.flatMap((asset, index) => {
+        const parts = rasterClockParts(asset.time, zone);
+        return parts ? [{ asset, index, parts }] : [];
+      }),
+    [selection.assets, zone]
+  );
+
+  const assetsByDay = useMemo(() => {
+    const grouped = new Map<
+      string,
+      Array<{ asset: Asset; index: number; parts: RasterClockParts }>
+    >();
+    timedAssets.forEach((item) => {
+      const current = grouped.get(item.parts.dateKey) || [];
+      current.push(item);
+      grouped.set(item.parts.dateKey, current);
+    });
+    grouped.forEach((items) =>
+      items.sort((left, right) => left.parts.secondsOfDay - right.parts.secondsOfDay)
+    );
+    return grouped;
+  }, [timedAssets]);
+
+  const modelRuns = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          selection.sourceAssets
+            .map((asset) => asset.model_run_time)
+            .filter((value): value is string => Boolean(value))
+        )
+      ).sort((left, right) => new Date(right).getTime() - new Date(left).getTime()),
+    [selection.sourceAssets]
+  );
+
+  useEffect(() => {
+    if (selectedParts) {
+      setVisibleMonth(calendarMonthKey(selectedParts.dateKey));
+    }
+  }, [selectedAsset?.time, zone]);
+
+  if (!timedAssets.length || !selectedParts || !selectedAsset) {
+    return (
+      <div className="precise-time-picker">
+        <div className="precision-empty">This product has no timestamped frames.</div>
+      </div>
+    );
+  }
+
+  const selectedDayAssets = assetsByDay.get(selectedParts.dateKey) || [];
+  const cells = calendarCells(visibleMonth);
+  const firstAvailable = timedAssets[0];
+  const lastAvailable = timedAssets[timedAssets.length - 1];
+  const leadHours =
+    selectedAsset.lead_time_hours ??
+    (selectedAsset.model_run_time && selectedAsset.time
+      ? Math.round(
+          (new Date(selectedAsset.time).getTime() -
+            new Date(selectedAsset.model_run_time).getTime()) /
+            3600000
+        )
+      : null);
+
+  const selectDay = (dateKey: string) => {
+    const candidates = assetsByDay.get(dateKey);
+    if (!candidates?.length) return;
+    const targetSeconds = selectedParts.secondsOfDay;
+    const closest = candidates.reduce((best, item) =>
+      Math.abs(item.parts.secondsOfDay - targetSeconds) <
+      Math.abs(best.parts.secondsOfDay - targetSeconds)
+        ? item
+        : best
+    );
+    onSelectIndex(closest.index);
+  };
+
+  const selectNearestNow = () => {
+    const index = nearestAssetIndex(selection.assets, Date.now());
+    if (index >= 0) onSelectIndex(index);
+  };
+
+  return (
+    <div className="precise-time-picker">
+      <div className="precision-heading">
+        <div>
+          <span className="precision-kicker">Temporal reference</span>
+          <strong>Exact date and time</strong>
+        </div>
+        <div className="precision-zone-toggle" aria-label="Calendar timezone">
+          <button
+            type="button"
+            className={zone === "lebanon" ? "active" : ""}
+            onClick={() => setZone("lebanon")}
+          >
+            Lebanon
+          </button>
+          <button
+            type="button"
+            className={zone === "utc" ? "active" : ""}
+            onClick={() => setZone("utc")}
+          >
+            UTC
+          </button>
+        </div>
+      </div>
+
+      {modelRuns.length > 0 && (
+        <label className="precision-field">
+          <span>Model run</span>
+          <select
+            value={selection.selectedRunTime || ""}
+            onChange={(event) => onSelectRun(event.target.value || null)}
+          >
+            <option value="">Latest available for each valid time</option>
+            {modelRuns.map((runTime) => (
+              <option key={runTime} value={runTime}>
+                {formatRasterClock(runTime, zone)}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+
+      <div className="precision-date-time-row">
+        <button
+          type="button"
+          className="precision-date-button"
+          onClick={() => setCalendarOpen((current) => !current)}
+          aria-expanded={calendarOpen}
+        >
+          <span>Date</span>
+          <strong>{selectedParts.day}/{selectedParts.month}/{selectedParts.year}</strong>
+          <small>{calendarOpen ? "Close calendar" : "Open calendar"}</small>
+        </button>
+        <label className="precision-field precision-time-field">
+          <span>Available time</span>
+          <select
+            value={String(selection.selectedIndex)}
+            onChange={(event) => onSelectIndex(Number(event.target.value))}
+          >
+            {selectedDayAssets.map((item) => (
+              <option key={item.asset.id} value={item.index}>
+                {item.parts.timeKey}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+
+      {calendarOpen && (
+        <div className="precision-calendar">
+          <div className="precision-calendar-toolbar">
+            <button
+              type="button"
+              aria-label="Previous month"
+              onClick={() => setVisibleMonth((current) => shiftCalendarMonth(current, -1))}
+            >
+              {"<"}
+            </button>
+            <strong>{calendarMonthLabel(visibleMonth)}</strong>
+            <button
+              type="button"
+              aria-label="Next month"
+              onClick={() => setVisibleMonth((current) => shiftCalendarMonth(current, 1))}
+            >
+              {">"}
+            </button>
+          </div>
+          <div className="precision-calendar-weekdays" aria-hidden="true">
+            {["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((day) => (
+              <span key={day}>{day}</span>
+            ))}
+          </div>
+          <div className="precision-calendar-grid">
+            {cells.map((cell) => {
+              const frames = assetsByDay.get(cell.dateKey)?.length || 0;
+              const isSelected = cell.dateKey === selectedParts.dateKey;
+              const isToday = cell.dateKey === todayParts?.dateKey;
+              return (
+                <button
+                  key={cell.dateKey}
+                  type="button"
+                  className={[
+                    !cell.inCurrentMonth ? "outside" : "",
+                    frames ? "available" : "",
+                    isSelected ? "selected" : "",
+                    isToday ? "today" : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" ")}
+                  disabled={!frames}
+                  onClick={() => selectDay(cell.dateKey)}
+                  title={
+                    frames
+                      ? `${frames} available frame${frames === 1 ? "" : "s"}`
+                      : "No published data"
+                  }
+                >
+                  <span>{cell.day}</span>
+                  {frames > 0 && <small>{frames}</small>}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      <div className="precision-actions">
+        <button type="button" onClick={selectNearestNow}>Nearest now</button>
+        <button type="button" onClick={() => onSelectIndex(lastAvailable.index)}>Latest</button>
+        <span>
+          {formatRasterClock(firstAvailable.asset.time, zone)} to{" "}
+          {formatRasterClock(lastAvailable.asset.time, zone)}
+        </span>
+      </div>
+
+      <div className="precision-comparison">
+        <div>
+          <span>Valid time · Lebanon</span>
+          <strong>{formatRasterClock(selectedAsset.time, "lebanon")}</strong>
+        </div>
+        <div>
+          <span>Valid time · UTC</span>
+          <strong>{formatRasterClock(selectedAsset.time, "utc")}</strong>
+        </div>
+        <div>
+          <span>Model run · UTC</span>
+          <strong>{formatRasterClock(selectedAsset.model_run_time, "utc")}</strong>
+        </div>
+        <div>
+          <span>Forecast lead</span>
+          <strong>{leadHours == null ? "-" : `+${leadHours} h`}</strong>
+        </div>
+      </div>
+      <div className="precision-parity-note">
+        Match DEWETRA using both the model run and valid time in UTC.
+      </div>
+    </div>
+  );
 }
 
 function floodSeverityColor(severity: string | undefined) {
@@ -1181,7 +1736,41 @@ const featuredSources = [
     { key: "modis", label: "MODIS", match: "MODIS Snow" },
     { key: "viirs", label: "VIIRS", match: "VIIRS FAPAR" },
     { key: "acmad", label: "ACMAD", match: "ACMAD CDI" },
+    {
+      key: "risico-cima-ippf",
+      label: "RISICO LIBANO",
+      match: "RISICO Lebanon Operational Fireline Intensity - PPF",
+    },
+    {
+      key: "risico-libano-aggr",
+      label: "RISICO LIBANO AGGR",
+      match: "RISICO LIBANO AGGR",
+    },
+    {
+      key: "risico-lebanon",
+      label: "RISICOLEBANON",
+      match: "RISICO Local Potential Fireline Intensity",
+    },
+    {
+      key: "risico-lebanon-aggr-2024",
+      label: "RISICOLEBANON_AGGR (2024)",
+      match: "RISICO Lebanon Daily Persistent FLI",
+    },
   ];
+
+const RISICO_FIRE_SUITE_DATASETS = new Set([
+  "RISICO Lebanon Operational Fireline Intensity - PPF",
+  "RISICO LIBANO AGGR",
+  "RISICO Local Potential Fireline Intensity",
+  "RISICO Lebanon Daily Persistent FLI",
+]);
+
+const RISICO_FIRE_SUITE_ORDER = [
+  "RISICO Lebanon Operational Fireline Intensity - PPF",
+  "RISICO LIBANO AGGR",
+  "RISICO Local Potential Fireline Intensity",
+  "RISICO Lebanon Daily Persistent FLI",
+];
 
 const hazardNavigationItems: Array<{
   key: HazardNavigationKey;
@@ -1208,6 +1797,13 @@ function datasetHazardNavigationKey(
   if (!dataset || !variable) return null;
   const signature = `${dataset.name} ${variable.variable_key} ${variable.display_name}`.toLowerCase();
   if (dataset.data_type === "vector" || signature.includes("flood")) return "flood";
+  if (
+    signature.includes("risico") ||
+    signature.includes("fireline") ||
+    signature.includes("fire danger") ||
+    signature.includes("rate of spread") ||
+    signature.includes("fuel moisture")
+  ) return "fire";
   if (signature.includes("soil") || signature.includes("smap")) return "soil-moisture";
   if (signature.includes("snow") || signature.includes("modis")) return "snow";
   if (signature.includes("fapar") || signature.includes("vegetation") || signature.includes("viirs")) return "vegetation";
@@ -1232,7 +1828,10 @@ export default function Home() {
   const [datasets, setDatasets] = useState<Dataset[]>([]);
   const [datasetsLoaded, setDatasetsLoaded] = useState(false);
   const [productRegistry, setProductRegistry] = useState<ProductDefinition[]>([]);
+  const [fireProducts, setFireProducts] = useState<FireProductOperational[]>([]);
   const [architectureBlueprint, setArchitectureBlueprint] = useState<ArchitectureBlueprint | null>(null);
+  const [wildfireStaticLayers, setWildfireStaticLayers] = useState<WildfireStaticLayer[]>([]);
+  const [activeWildfireLayerKey, setActiveWildfireLayerKey] = useState<string | null>(null);
   const [activeRaster, setActiveRaster] = useState<RasterSelection | null>(null);
   const [activeVectors, setActiveVectors] = useState<VectorLayer[]>([]);
   const [opacity, setOpacity] = useState(0.8);
@@ -1365,6 +1964,34 @@ export default function Home() {
       });
   };
 
+  const loadWildfireStaticLayers = () => {
+    apiFetch(`${API_BASE}/risico/static/wildfire-layers`)
+      .then(async (response) => {
+        if (!response.ok) {
+          throw new Error(`Wildfire static layers request failed (${response.status})`);
+        }
+        return response.json();
+      })
+      .then((data) => {
+        setWildfireStaticLayers(Array.isArray(data?.layers) ? data.layers : []);
+      })
+      .catch(() => setWildfireStaticLayers([]));
+  };
+
+  const loadFireProducts = () => {
+    apiFetch(`${API_BASE}/risico/fire-products`)
+      .then(async (response) => {
+        if (!response.ok) {
+          throw new Error(`Fire products request failed (${response.status})`);
+        }
+        return response.json();
+      })
+      .then((data) => {
+        setFireProducts(Array.isArray(data?.products) ? data.products : []);
+      })
+      .catch(() => setFireProducts([]));
+  };
+
   useEffect(() => {
     setIsClientMounted(true);
   }, []);
@@ -1384,6 +2011,8 @@ export default function Home() {
   useEffect(() => {
     loadDatasets();
     loadProductRegistry();
+    loadWildfireStaticLayers();
+    loadFireProducts();
   }, []);
 
   useEffect(() => {
@@ -1419,10 +2048,10 @@ export default function Home() {
         pitch: 0,
         bearing: 0,
         minZoom: 1.2,
-        // Work around a MapLibre ResizeObserver render-loop issue in dev/HMR.
-        trackResize: false,
+        trackResize: true,
       });
 
+      mapRef.current = map;
       map.dragRotate.enable();
       map.touchZoomRotate.enableRotation();
 
@@ -1447,6 +2076,13 @@ export default function Home() {
         // Keep the upstream basemap style untouched.
         // Runtime label rewrites on the Carto style were producing invalid
         // MapLibre expressions in dev.
+        // The operations panels mount after the map. Resize again once that
+        // layout has painted so the WebGL canvas cannot retain a zero-size
+        // startup viewport.
+        requestAnimationFrame(() => {
+          map.resize();
+          requestAnimationFrame(() => map.resize());
+        });
         setMapReady(true);
       });
 
@@ -1526,7 +2162,6 @@ export default function Home() {
         setCursorPosition({ lng, lat });
       });
 
-      mapRef.current = map;
     };
 
     initMap();
@@ -1657,6 +2292,17 @@ export default function Home() {
   const activeRasterProduct = activeRaster
     ? productRegistryByDatasetName[activeRaster.dataset.name]
     : undefined;
+  const fireProductsByDatasetName = useMemo(
+    () =>
+      fireProducts.reduce<Record<string, FireProductOperational>>((acc, product) => {
+        acc[product.dataset_name] = product;
+        return acc;
+      }, {}),
+    [fireProducts]
+  );
+  const activeFireProduct = activeRaster
+    ? fireProductsByDatasetName[activeRaster.dataset.name]
+    : undefined;
 
   const featuredDatasetButtons = useMemo(() => {
     const datasetList = Array.isArray(datasets) ? datasets : [];
@@ -1682,15 +2328,71 @@ export default function Home() {
     });
   }, [datasets, activeVectors, activeRaster, productRegistryByDatasetName]);
 
+  const hazardCatalogueDatasetButtons = useMemo(() => {
+    const featuredMatches = new Set(featuredSources.map((source) => source.match));
+    const dynamicButtons = (Array.isArray(datasets) ? datasets : []).flatMap((dataset) => {
+      if (featuredMatches.has(dataset.name)) return [];
+      const variable = dataset.variables?.[0];
+      if (!variable) return [];
+      if (
+        datasetHazardNavigationKey(dataset, variable) === "fire" &&
+        !RISICO_FIRE_SUITE_DATASETS.has(dataset.name)
+      ) {
+        return [];
+      }
+      const product = productRegistryByDatasetName[dataset.name];
+      const isActive = dataset.data_type === "vector"
+        ? Boolean(
+            activeVectors.find(
+              (item) =>
+                item.dataset.id === dataset.id &&
+                item.variable.variable_key === variable.variable_key
+            )
+          )
+        : Boolean(
+            activeRaster?.dataset.id === dataset.id &&
+              activeRaster.variable.variable_key === variable.variable_key
+          );
+      return [{
+        source: {
+          key: `dataset-${dataset.id}`,
+          label: product?.catalog_name || dataset.name,
+          match: dataset.name,
+        },
+        dataset,
+        product,
+        variable,
+        isActive,
+      }];
+    });
+
+    return [
+      ...featuredDatasetButtons.filter(({ dataset, variable }) => dataset && variable),
+      ...dynamicButtons,
+    ];
+  }, [
+    datasets,
+    activeVectors,
+    activeRaster,
+    featuredDatasetButtons,
+    productRegistryByDatasetName,
+  ]);
+
   const hazardNavigationSources = useMemo(() => {
-    return featuredDatasetButtons.filter(({ dataset, variable }) => {
+    const sources = hazardCatalogueDatasetButtons.filter(({ dataset, variable }) => {
       if (!dataset || !variable) return false;
       return activeHazardNavigation === "all" || datasetHazardNavigationKey(dataset, variable) === activeHazardNavigation;
     });
-  }, [featuredDatasetButtons, activeHazardNavigation]);
+    if (activeHazardNavigation !== "fire") return sources;
+    return [...sources].sort((left, right) => {
+      const rank = (name: string | undefined) =>
+        name ? RISICO_FIRE_SUITE_ORDER.indexOf(name) : -1;
+      return rank(left.dataset?.name) - rank(right.dataset?.name);
+    });
+  }, [hazardCatalogueDatasetButtons, activeHazardNavigation]);
 
   const hazardNavigationCounts = useMemo(() => {
-    return featuredDatasetButtons.reduce<Record<HazardNavigationKey, number>>(
+    const counts = hazardCatalogueDatasetButtons.reduce<Record<HazardNavigationKey, number>>(
       (counts, item) => {
         const key = datasetHazardNavigationKey(item.dataset, item.variable);
         if (item.dataset && item.variable) {
@@ -1714,7 +2416,18 @@ export default function Home() {
         drought: 0,
       }
     );
-  }, [featuredDatasetButtons]);
+    return counts;
+  }, [hazardCatalogueDatasetButtons]);
+
+  const showWildfireStaticSources = false;
+  const hazardNavigationSourceCount =
+    hazardNavigationSources.length + (
+      showWildfireStaticSources
+        ? wildfireStaticLayers.length
+        : 0
+    );
+  const activeWildfireLayer =
+    wildfireStaticLayers.find((layer) => layer.key === activeWildfireLayerKey) || null;
 
   const sourceMatchesCatalogueView = (dataset: Dataset | undefined) => {
     if (sourceCatalogueView === "all") return true;
@@ -1738,7 +2451,18 @@ export default function Home() {
   const visibleDatasetsByCategory = Object.entries(datasetsByCategory).reduce<Record<string, Dataset[]>>(
     (acc, [category, items]) => {
       const visibleItems = items.filter(
-        (dataset) => sourceMatchesCatalogueView(dataset) && sourceMatchesSearch(dataset, displayDatasetName(dataset))
+        (dataset) => {
+          const variable = dataset.variables?.[0];
+          const isHiddenFireComponent =
+            variable &&
+            datasetHazardNavigationKey(dataset, variable) === "fire" &&
+            !RISICO_FIRE_SUITE_DATASETS.has(dataset.name);
+          return (
+            !isHiddenFireComponent &&
+            sourceMatchesCatalogueView(dataset) &&
+            sourceMatchesSearch(dataset, displayDatasetName(dataset))
+          );
+        }
       );
       if (visibleItems.length > 0) acc[category] = visibleItems;
       return acc;
@@ -1793,10 +2517,14 @@ export default function Home() {
   useEffect(() => {
   const inlineColorMap =
     rasterStyle?.colormap && typeof rasterStyle.colormap === "object"
-      ? (rasterStyle.colormap as TitilerColorMap)
+      ? rasterStyle.colormap
       : null;
   if (inlineColorMap) {
-    setExactLegendGradient(toExactLegendGradient(inlineColorMap));
+    setExactLegendGradient(
+      Array.isArray(inlineColorMap)
+        ? toIntervalLegendGradient(inlineColorMap as TitilerIntervalColorMap)
+        : toExactLegendGradient(inlineColorMap as TitilerColorMap)
+    );
     return;
   }
 
@@ -1994,6 +2722,8 @@ export default function Home() {
 
   const currentActiveAsset = activeRaster?.assets[activeRaster.selectedIndex] || null;
   const renderedRasterUri = cumulativeRaster?.uri || currentActiveAsset?.uri || null;
+  const renderedRasterRevision =
+    cumulativeRaster?.uri || currentActiveAsset?.checksum || currentActiveAsset?.id || null;
   const renderedRasterTimeLabel = cumulativeRaster
     ? `${cumulativeRaster.label}: ${formatTime(cumulativeRaster.start_time)} to ${formatTime(cumulativeRaster.end_time)}`
     : currentActiveAsset?.time
@@ -2020,7 +2750,14 @@ export default function Home() {
 
     if (!renderedRasterUri) return;
 
-    const tileUrl = buildTileUrl(renderedRasterUri, rasterStyle, String(Date.now()));
+    // Render the ingested CIMA coverage through TiTiler. The stored COG keeps
+    // the provider's numeric values, while avoiding a runtime dependency on
+    // the provider WMS (which may be unavailable after ingestion).
+    const tileUrl = buildTileUrl(
+      renderedRasterUri,
+      rasterStyle,
+      renderedRasterRevision || String(Date.now())
+    );
 
     if (map.getLayer(layerId)) {
       map.removeLayer(layerId);
@@ -2037,6 +2774,10 @@ export default function Home() {
       maxzoom: 12,
     });
 
+    const contextLayerId = map.getStyle().layers?.find(
+      (layer: { id: string; type?: string }) =>
+        layer.type === "line" || layer.type === "symbol"
+    )?.id;
     map.addLayer({
       id: layerId,
       type: "raster",
@@ -2050,8 +2791,67 @@ export default function Home() {
         "raster-brightness-min": rasterStyle?.brightnessMin ?? 0,
         "raster-brightness-max": rasterStyle?.brightnessMax ?? 1,
       },
+    }, contextLayerId);
+  }, [
+    activeRaster,
+    renderedRasterUri,
+    renderedRasterRevision,
+    rasterStyle,
+    opacity,
+    mapReady,
+    styleVersion,
+  ]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady) return;
+
+    wildfireStaticLayers.forEach((layer) => {
+      const layerId = `wildfire-static-${layer.key}`;
+      const sourceId = `wildfire-static-${layer.key}`;
+      if (map.getLayer(layerId)) map.removeLayer(layerId);
+      if (map.getSource(sourceId)) map.removeSource(sourceId);
     });
-  }, [activeRaster, renderedRasterUri, rasterStyle, opacity, mapReady, styleVersion]);
+
+    if (!activeWildfireLayer) return;
+
+    const sourceId = `wildfire-static-${activeWildfireLayer.key}`;
+    const layerId = `wildfire-static-${activeWildfireLayer.key}`;
+    map.addSource(sourceId, {
+      type: "raster",
+      tiles: [activeWildfireLayer.tile_url],
+      tileSize: 256,
+      minzoom: activeWildfireLayer.min_zoom,
+      maxzoom: activeWildfireLayer.max_zoom,
+      attribution: activeWildfireLayer.provider,
+    });
+    map.addLayer({
+      id: layerId,
+      type: "raster",
+      source: sourceId,
+      paint: {
+        "raster-opacity": 0.82,
+        "raster-resampling": "nearest",
+        "raster-contrast": 0.04,
+        "raster-saturation": 0.08,
+      },
+    });
+
+    const [west, south, east, north] = activeWildfireLayer.extent;
+    map.fitBounds(
+      [
+        [west, south],
+        [east, north],
+      ],
+      {
+        padding: 72,
+        maxZoom: activeWildfireLayer.min_zoom,
+        duration: 900,
+        bearing: 0,
+        pitch: 0,
+      }
+    );
+  }, [activeWildfireLayer, wildfireStaticLayers, mapReady, styleVersion]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -2466,8 +3266,44 @@ export default function Home() {
     setActiveRaster({
       dataset,
       variable,
+      sourceAssets: assets,
       assets: constrained.assets,
       selectedIndex: constrained.selectedIndex,
+      selectedRunTime: null,
+    });
+  };
+
+  const selectActiveRasterIndex = (index: number) => {
+    setIsPlaying(false);
+    setActiveRaster((previous) => {
+      if (!previous || index < 0 || index >= previous.assets.length) return previous;
+      return { ...previous, selectedIndex: index };
+    });
+  };
+
+  const selectActiveRasterRun = (runTime: string | null) => {
+    setIsPlaying(false);
+    setActiveRaster((previous) => {
+      if (!previous) return previous;
+      const currentTime = previous.assets[previous.selectedIndex]?.time;
+      const runAssets = runTime
+        ? previous.sourceAssets.filter(
+            (asset) => asset.model_run_time === runTime
+          )
+        : previous.sourceAssets;
+      const constrained = constrainRasterAssets(runAssets);
+      let selectedIndex = constrained.selectedIndex;
+      if (currentTime) {
+        const currentTimeMs = new Date(currentTime).getTime();
+        const nearest = nearestAssetIndex(constrained.assets, currentTimeMs);
+        if (nearest >= 0) selectedIndex = nearest;
+      }
+      return {
+        ...previous,
+        assets: constrained.assets,
+        selectedIndex,
+        selectedRunTime: runTime,
+      };
     });
   };
 
@@ -2589,7 +3425,7 @@ export default function Home() {
   };
 
   const initialUiReady = isClientMounted && mapReady && datasetsLoaded && apiStatus !== "checking";
-  const hasLegendContent = Boolean(activeRaster || floodLayerActive);
+  const hasLegendContent = Boolean(activeRaster || floodLayerActive || activeWildfireLayer);
   const googleRanges = selectedFloodForecast?.forecast_ranges || [];
   const googleThresholds = selectedFloodForecast?.thresholds || {};
   const hasGoogleForecastSeries = googleRanges.length > 0;
@@ -2706,6 +3542,32 @@ export default function Home() {
             <nav className="map-command-nav" aria-label="Map display controls">
               <button
                 type="button"
+                className="map-command-item"
+                title="Return to globe view"
+                onClick={() => {
+                  const map = mapRef.current;
+                  if (!map) return;
+                  try {
+                    map.setProjection({ type: "globe" });
+                  } catch {
+                    // Older MapLibre builds keep their current projection.
+                  }
+                  map.easeTo({
+                    center: [20, 20],
+                    zoom: 1.7,
+                    pitch: 0,
+                    bearing: 0,
+                    duration: 900,
+                  });
+                }}
+              >
+                <span className="toolbar-glyph" aria-hidden="true">
+                  <svg viewBox="0 0 24 24"><path d="M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18Zm0 0c2.2-2.4 3.3-5.4 3.3-9S14.2 5.4 12 3m0 18c-2.2-2.4-3.3-5.4-3.3-9S9.8 5.4 12 3M3.5 9h17m-17 6h17" /></svg>
+                </span>
+                <span>Globe</span>
+              </button>
+              <button
+                type="button"
                 className={hybridLayerEnabled ? "map-command-item active" : "map-command-item"}
                 title={hybridLayerEnabled ? "Disable satellite overlay" : "Enable satellite overlay"}
                 onClick={() => setHybridLayerEnabled((prev) => !prev)}
@@ -2788,37 +3650,88 @@ export default function Home() {
                     <div className="hazard-source-heading">
                       <div>
                         <span>{hazardNavigationItems.find((item) => item.key === activeHazardNavigation)?.label}</span>
-                        <strong>{hazardNavigationSources.length} connected source{hazardNavigationSources.length === 1 ? "" : "s"}</strong>
+                        <strong>{hazardNavigationSourceCount} connected source{hazardNavigationSourceCount === 1 ? "" : "s"}</strong>
                       </div>
                       <span className="hazard-source-instruction">Select to render on map</span>
                     </div>
-                    {hazardNavigationSources.length > 0 ? (
+                    {hazardNavigationSourceCount > 0 ? (
                       <div className="hazard-source-grid">
-                        {hazardNavigationSources.map(({ source, dataset, product, variable, isActive }) => (
-                          <button
-                            type="button"
-                            key={source.key}
-                            className={isActive ? "hazard-source-card active" : "hazard-source-card"}
-                            disabled={!dataset || !variable}
-                            onClick={() => {
-                              if (!dataset || !variable) return;
-                              if (dataset.data_type === "vector") {
-                                void toggleVector(dataset, variable);
-                              } else {
-                                void toggleRaster(dataset, variable);
-                              }
-                              setHazardMenuOpen(false);
-                            }}
-                          >
-                            <span className={`hazard-source-status hazard-source-status-${dataset?.category || "pending"}`} aria-hidden="true" />
-                            <span className="hazard-source-card-copy">
-                              <strong>{source.label}</strong>
-                              <small>{dataset?.provider || product?.provider || "Source pending"}</small>
-                              <span>{datasetLatestLabel(dataset)}</span>
-                            </span>
-                            <span className="hazard-source-action">{isActive ? "Hide" : dataset && variable ? "Show" : "Pending"}</span>
-                          </button>
-                        ))}
+                        {hazardNavigationSources.map(({ source, dataset, product, variable, isActive }) => {
+                          const authority = risicoAuthority(dataset, product);
+                          const operational = dataset
+                            ? fireProductsByDatasetName[dataset.name]
+                            : undefined;
+                          return (
+                            <button
+                              type="button"
+                              key={source.key}
+                              className={isActive ? "hazard-source-card active" : "hazard-source-card"}
+                              disabled={!dataset || !variable}
+                              onClick={() => {
+                                if (!dataset || !variable) return;
+                                if (dataset.data_type === "vector") {
+                                  void toggleVector(dataset, variable);
+                                } else {
+                                  void toggleRaster(dataset, variable);
+                                }
+                                setHazardMenuOpen(false);
+                              }}
+                            >
+                              <span className={`hazard-source-status hazard-source-status-${dataset?.category || "pending"}`} aria-hidden="true" />
+                              <span className="hazard-source-card-copy">
+                                <strong>{source.label}</strong>
+                                {authority && (
+                                  <span className={`source-authority source-authority-${authority.kind}`}>
+                                    {authority.label}
+                                  </span>
+                                )}
+                                <small>{dataset?.provider || product?.provider || "Source pending"}</small>
+                                <span>{datasetLatestLabel(dataset)}</span>
+                                {operational?.latest_run && (
+                                  <span>
+                                    Pipeline: {operational.latest_run.status} · Quality:{" "}
+                                    {operational.latest_run.quality_status.toUpperCase()}
+                                  </span>
+                                )}
+                                {operational?.latest_run?.error_message && (
+                                  <span title={operational.latest_run.error_message}>
+                                    {operational.latest_run.error_category || "Pipeline error"}
+                                  </span>
+                                )}
+                              </span>
+                              <span className="hazard-source-action">{isActive ? "Hide" : dataset && variable ? "Show" : "Pending"}</span>
+                            </button>
+                          );
+                        })}
+                        {showWildfireStaticSources && wildfireStaticLayers.map((layer) => {
+                          const isActive = activeWildfireLayerKey === layer.key;
+                          return (
+                            <button
+                              type="button"
+                              key={layer.key}
+                              className={isActive ? "hazard-source-card active" : "hazard-source-card"}
+                              onClick={() => {
+                                setActiveWildfireLayerKey(isActive ? null : layer.key);
+                                setLegendOpen(true);
+                                setHazardMenuOpen(false);
+                              }}
+                            >
+                              <span className="hazard-source-status hazard-source-status-static" aria-hidden="true" />
+                              <span className="hazard-source-card-copy">
+                                <strong>{layer.title}</strong>
+                                <small>{layer.provider}</small>
+                                <span>
+                                  {layer.usage === "research_model_input"
+                                    ? "Lebanon fuel input · research calibrated"
+                                    : layer.usage === "terrain_model_input"
+                                      ? "Terrain input · 100 m baseline"
+                                      : "National wildfire baseline · visualization"}
+                                </span>
+                              </span>
+                              <span className="hazard-source-action">{isActive ? "Hide" : "Show"}</span>
+                            </button>
+                          );
+                        })}
                       </div>
                     ) : (
                       <div className="hazard-source-empty">
@@ -3143,10 +4056,7 @@ export default function Home() {
                         <button
                           className="ts-btn"
                           title="Previous"
-                          onClick={() => {
-                            setIsPlaying(false);
-                            setActiveRaster((prev) => prev ? { ...prev, selectedIndex: Math.max(0, prev.selectedIndex - 1) } : prev);
-                          }}
+                          onClick={() => selectActiveRasterIndex(Math.max(0, idx - 1))}
                           disabled={idx === 0}
                         >{"<"}</button>
                         <button
@@ -3157,10 +4067,7 @@ export default function Home() {
                         <button
                           className="ts-btn"
                           title="Next"
-                          onClick={() => {
-                            setIsPlaying(false);
-                            setActiveRaster((prev) => prev ? { ...prev, selectedIndex: Math.min(prev.assets.length - 1, prev.selectedIndex + 1) } : prev);
-                          }}
+                          onClick={() => selectActiveRasterIndex(Math.min(total - 1, idx + 1))}
                           disabled={idx === total - 1}
                         >{">"}</button>
                       </div>
@@ -3177,12 +4084,7 @@ export default function Home() {
                         min={0}
                         max={total - 1}
                         value={idx}
-                        onChange={(event) => {
-                          setIsPlaying(false);
-                          setActiveRaster((prev) =>
-                            prev ? { ...prev, selectedIndex: Number(event.target.value) } : prev
-                          );
-                        }}
+                        onChange={(event) => selectActiveRasterIndex(Number(event.target.value))}
                         style={{
                           background: `linear-gradient(to right, var(--ts-fill) 0%, var(--ts-fill) ${fillPercent}%, var(--ts-track) ${fillPercent}%, var(--ts-track) 100%)`
                         }}
@@ -3194,9 +4096,24 @@ export default function Home() {
                       <span className="ts-now-label" style={{ left: `${nowPercent}%` }}>NOW</span>
                       <span className="ts-edge-label ts-edge-label-end">{formatTime(activeRaster.assets[total - 1].time)}</span>
                     </div>
+                    {activeRaster.assets[idx].model_run_time && (
+                      <div className="active-info-text">
+                        Model run: {formatTime(activeRaster.assets[idx].model_run_time)}
+                        {activeRaster.assets[idx].lead_time_hours != null
+                          ? ` | Lead: +${activeRaster.assets[idx].lead_time_hours} h`
+                          : ""}
+                      </div>
+                    )}
                   </div>
                 );
               })()}
+              {activeRaster.assets.length > 0 && (
+                <PreciseRasterCalendar
+                  selection={activeRaster}
+                  onSelectIndex={selectActiveRasterIndex}
+                  onSelectRun={selectActiveRasterRun}
+                />
+              )}
               {isPrecipitationSelection(activeRaster) && (
                 <div className="cumulative-control">
                   <div className="cumulative-header">
@@ -3275,6 +4192,43 @@ export default function Home() {
                       </div>
                       <div className="active-info-text">
                         Applied automatically from the product definition; {activeRasterProduct.portrayal.interpolation || "native"} interpolation.
+                      </div>
+                    </div>
+                  )}
+                  {(() => {
+                    const authority = risicoAuthority(activeRaster.dataset, activeRasterProduct);
+                    if (!authority) return null;
+                    return (
+                      <div className={`active-info-box active-info-${authority.kind}`}>
+                        <div className="active-info-title">{authority.label}</div>
+                        <div className="active-info-text">{authority.detail}</div>
+                      </div>
+                    );
+                  })()}
+                  {activeFireProduct && (
+                    <div className={`active-info-box active-info-${
+                      activeFireProduct.latest_run?.quality_status === "green"
+                        ? "authoritative"
+                        : "research"
+                    }`}>
+                      <div className="active-info-title">Operational provenance</div>
+                      <div className="active-info-text">
+                        {activeFireProduct.provider} · {activeFireProduct.authority}
+                      </div>
+                      <div className="active-info-text">
+                        Version {activeFireProduct.processing_version} · Quality{" "}
+                        {(activeFireProduct.latest_run?.quality_status || "grey").toUpperCase()}
+                      </div>
+                      <div className="active-info-text">
+                        Run{" "}
+                        {formatInLebanonTime(
+                          activeFireProduct.latest_run?.model_run_time,
+                          "not recorded"
+                        )}{" "}
+                        · {activeFireProduct.latest_run?.output_count || 0} output(s)
+                      </div>
+                      <div className="active-info-text">
+                        Owner cadence: {activeFireProduct.cadence}
                       </div>
                     </div>
                   )}
@@ -3696,6 +4650,29 @@ export default function Home() {
         </div>
       )}
 
+      {initialUiReady && activeWildfireLayer && legendOpen && (
+        <div className={activeRaster ? "legend legend-static legend-stacked" : "legend legend-static"}>
+          <button className="legend-close" title="Hide legend" onClick={() => setLegendOpen(false)}>X</button>
+          <div className="legend-title">{activeWildfireLayer.title}</div>
+          <div className="legend-subtitle">{activeWildfireLayer.provider}</div>
+          <div className="legend-static-classes">
+            {activeWildfireLayer.legend.map((entry) => (
+              <div className="legend-static-row" key={`${activeWildfireLayer.key}-${entry.label}`}>
+                <span className="legend-static-swatch" style={{ backgroundColor: entry.color }} />
+                <span>{entry.label}</span>
+              </div>
+            ))}
+          </div>
+          <div className="legend-hint">
+            {activeWildfireLayer.usage === "research_model_input"
+              ? "This categorical layer is used by the local RISICO research pipeline. It is not yet certified for official warnings."
+              : activeWildfireLayer.usage === "terrain_model_input"
+                ? "The local RISICO pipeline derives slope and aspect from this terrain baseline."
+                : "Reference visualization only. The original categorical GIS raster is required for RISICO calculations."}
+          </div>
+        </div>
+      )}
+
       {initialUiReady && floodLayerActive && legendOpen && (
         <div className={activeRaster ? "legend legend-flood legend-stacked" : "legend legend-flood"}>
           <button className="legend-close" title="Hide legend" onClick={() => setLegendOpen(false)}>X</button>
@@ -3722,7 +4699,7 @@ export default function Home() {
         </div>
       )}
 
-      <div ref={mapContainerRef} className="map" style={{ opacity: mapReady ? 1 : 0 }} />
+      <div ref={mapContainerRef} className="map" />
 
       {initialUiReady && selectedFloodPoint && (
         <aside className={sidebarOpen ? "river-card river-card-google sidebar-offset" : "river-card river-card-google"}>

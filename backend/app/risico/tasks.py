@@ -736,6 +736,40 @@ def _latest_asset_run(dataset_name: str) -> datetime:
     return row["model_run_time"]
 
 
+def _latest_complete_daily_run(dataset_name: str, *, minimum_slices: int = 4) -> datetime:
+    row = db.fetch_one(
+        """
+        SELECT model_run_time
+        FROM (
+            SELECT
+                a.model_run_time,
+                (a.time AT TIME ZONE 'Asia/Beirut')::date AS local_day,
+                COUNT(*) AS slice_count
+            FROM datasets d
+            JOIN dataset_assets a ON a.dataset_id = d.id
+            WHERE d.name = %(dataset_name)s
+              AND a.asset_type = 'raster_cog'
+              AND a.model_run_time IS NOT NULL
+            GROUP BY a.model_run_time, local_day
+            HAVING COUNT(*) >= %(minimum_slices)s
+        ) complete_days
+        ORDER BY model_run_time DESC, local_day DESC
+        LIMIT 1
+        """,
+        {
+            "dataset_name": dataset_name,
+            "minimum_slices": minimum_slices,
+        },
+    )
+    if not row or not row["model_run_time"]:
+        raise PipelineError(
+            ErrorCategory.MISSING_FORECAST_STEPS,
+            f"No complete Beirut-local day is available for {dataset_name}",
+            retryable=True,
+        )
+    return row["model_run_time"]
+
+
 @celery_app.task(bind=True, name="risico.aggregate_libano", max_retries=4)
 def aggregate_risico_libano_task(
     self,
@@ -747,7 +781,9 @@ def aggregate_risico_libano_task(
     model_run_time = (
         parse_utc(run_time)
         if run_time
-        else _latest_asset_run("RISICO Lebanon Operational Fireline Intensity - PPF")
+        else _latest_complete_daily_run(
+            "RISICO Lebanon Operational Fireline Intensity - PPF"
+        )
     )
     try:
         return aggregate_risico_libano(
@@ -795,7 +831,7 @@ def aggregate_risicolebanon_task(
     model_run_time = (
         parse_utc(run_time)
         if run_time
-        else _latest_asset_run("RISICO Local Potential Fireline Intensity")
+        else _latest_complete_daily_run("RISICO Local Potential Fireline Intensity")
     )
     try:
         return aggregate_risicolebanon(
