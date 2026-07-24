@@ -4,7 +4,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.redis_utils import get_async_redis, updates_channel
-from app.routers import analytics, auth, catalog, google_flood, identify, jobs, metrics, products
+from app.routers import analytics, auth, catalog, google_flood, identify, jobs, metrics, products, risico
 
 app = FastAPI(title="Climate + Flood Data API", version="0.2.0")
 
@@ -52,3 +52,4 @@ app.include_router(auth.router)
 app.include_router(metrics.router)
 app.include_router(google_flood.router)
 app.include_router(products.router)
+app.include_router(risico.router)

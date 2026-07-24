@@ -1,5 +1,8 @@
 # Target Architecture
 
+The wildfire/RISICO extension is documented in
+[`docs/risico_pipeline.md`](risico_pipeline.md).
+
 This repository is evolving toward a DEWETRA-style operational architecture with a modern implementation stack.
 
 ## Design Principles

@@ -1,0 +1,13 @@
+# id d0_kg_m2 d1_kg_m2 hhv_kj_kg umid_percent v0_m_h T0_h sat_percent use_ndvi name
+G1 0.5 -9999 17000 -9999 76 12 40 false Grass_Crop_Low
+G2 0.5 -9999 17000 -9999 108 12 40 false Grass_Crop_Medium
+G3 0.5 -9999 17000 -9999 120 12 40 false Grass_Crop_High
+B1 1.5 3 20000 60 63 60 60 false Broadleaf_Low
+B2 1.5 3 20000 60 90 60 60 false Broadleaf_Medium
+B3 1.5 3 20000 60 100 60 60 false Broadleaf_High
+S1 1 3 21000 45 88 24 40 false Shrub_Low
+S2 1 3 21000 45 126 24 40 false Shrub_Medium
+S3 1 3 21000 45 140 24 40 false Shrub_High
+C1 1 4 21000 55 113 48 50 false Conifer_Low
+C2 1 4 21000 55 162 48 50 false Conifer_Medium
+C3 1 4 21000 55 180 48 50 false Conifer_High

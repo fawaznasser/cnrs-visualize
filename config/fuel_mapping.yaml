@@ -1,0 +1,17 @@
+source: ESA WorldCover
+version: "2021"
+notes: >
+  No RISICO fuel parameters are assigned by default. Each class remains unknown
+  until an authoritative parameter source and institutional validation are supplied.
+classes:
+  - {source_land_cover_class: 10, source_description: Tree cover, risico_fuel_class: null, fuel_description: Unknown, parameter_source: null, confidence_level: unknown, validation_status: pending}
+  - {source_land_cover_class: 20, source_description: Shrubland, risico_fuel_class: null, fuel_description: Unknown, parameter_source: null, confidence_level: unknown, validation_status: pending}
+  - {source_land_cover_class: 30, source_description: Grassland, risico_fuel_class: null, fuel_description: Unknown, parameter_source: null, confidence_level: unknown, validation_status: pending}
+  - {source_land_cover_class: 40, source_description: Cropland, risico_fuel_class: null, fuel_description: Unknown, parameter_source: null, confidence_level: unknown, validation_status: pending}
+  - {source_land_cover_class: 50, source_description: Built-up, risico_fuel_class: null, fuel_description: Non-fuel pending validation, parameter_source: null, confidence_level: unknown, validation_status: pending}
+  - {source_land_cover_class: 60, source_description: Bare or sparse vegetation, risico_fuel_class: null, fuel_description: Unknown, parameter_source: null, confidence_level: unknown, validation_status: pending}
+  - {source_land_cover_class: 70, source_description: Snow and ice, risico_fuel_class: null, fuel_description: Non-fuel pending validation, parameter_source: null, confidence_level: unknown, validation_status: pending}
+  - {source_land_cover_class: 80, source_description: Permanent water bodies, risico_fuel_class: null, fuel_description: Non-fuel pending validation, parameter_source: null, confidence_level: unknown, validation_status: pending}
+  - {source_land_cover_class: 90, source_description: Herbaceous wetland, risico_fuel_class: null, fuel_description: Unknown, parameter_source: null, confidence_level: unknown, validation_status: pending}
+  - {source_land_cover_class: 95, source_description: Mangroves, risico_fuel_class: null, fuel_description: Unknown, parameter_source: null, confidence_level: unknown, validation_status: pending}
+  - {source_land_cover_class: 100, source_description: Moss and lichen, risico_fuel_class: null, fuel_description: Unknown, parameter_source: null, confidence_level: unknown, validation_status: pending}

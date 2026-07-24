@@ -165,6 +165,148 @@ SOURCE_DEFAULTS: dict[str, dict[str, Any]] = {
         "processing_chain": ["google_flood_refresher", "GeoJSON/vector tables", "dashboard"],
         "alert_thresholds": ["no flooding", "above normal", "warning", "danger", "extreme"],
     },
+    "RISICO Lebanon Operational Fireline Intensity - PPF": {
+        "product_key": "risico-cima-ippf",
+        "hazard_family": "fire",
+        "pipeline_type": "raw",
+        "generation_mode": "scheduled",
+        "update_cadence": "hourly synchronization after CIMA publication",
+        "retention_policy": "rolling authoritative forecast archive",
+        "processing_chain": ["CIMA DDS WCS", "sentinel normalization", "COG conversion", "dashboard"],
+    },
+    "RISICO LIBANO AGGR": {
+        "product_key": "risico-libano-aggr-independent",
+        "hazard_family": "fire",
+        "pipeline_type": "derived",
+        "generation_mode": "scheduled-after-source",
+        "update_cadence": "daily aggregate, refreshed after CIMA synchronization",
+        "retention_policy": "rolling independent aggregate archive",
+        "processing_chain": [
+            "CIMA RISICOLIBANO IPPF",
+            "daily upper-quartile persistence mean",
+            "COG conversion",
+            "dashboard",
+        ],
+    },
+    "RISICO Local Dead Fine Fuel Moisture": {
+        "product_key": "risico-local-dffm",
+        "hazard_family": "fire",
+        "pipeline_type": "derived",
+        "generation_mode": "scheduled",
+        "update_cadence": "every 6 h after ECMWF Open availability",
+        "retention_policy": "rolling local research forecast archive",
+        "processing_chain": ["ECMWF Open", "RISICO v2025", "COG conversion", "dashboard"],
+    },
+    "RISICO Local Potential Rate of Spread": {
+        "product_key": "risico-local-spread",
+        "hazard_family": "fire",
+        "pipeline_type": "derived",
+        "generation_mode": "scheduled",
+        "update_cadence": "every 6 h after ECMWF Open availability",
+        "retention_policy": "rolling local research forecast archive",
+        "processing_chain": ["ECMWF Open", "RISICO v2025", "COG conversion", "dashboard"],
+    },
+    "RISICO Local Potential Fireline Intensity": {
+        "product_key": "risico-local-intensity",
+        "hazard_family": "fire",
+        "pipeline_type": "derived",
+        "generation_mode": "scheduled",
+        "update_cadence": "every 6 h after ECMWF Open availability",
+        "retention_policy": "rolling local research forecast archive",
+        "processing_chain": ["ECMWF Open", "RISICO v2025", "COG conversion", "dashboard"],
+    },
+    "RISICO Local Wind-Topography Effect": {
+        "product_key": "risico-local-wind-topography",
+        "hazard_family": "fire",
+        "pipeline_type": "derived",
+        "generation_mode": "scheduled",
+        "update_cadence": "every 6 h after ECMWF Open availability",
+        "retention_policy": "rolling local research forecast archive",
+        "processing_chain": ["ECMWF Open", "RISICO v2025", "COG conversion", "dashboard"],
+    },
+    "RISICO Local Meteorological Fire Danger": {
+        "product_key": "risico-local-meteo",
+        "hazard_family": "fire",
+        "pipeline_type": "derived",
+        "generation_mode": "scheduled",
+        "update_cadence": "every 6 h after ECMWF Open availability",
+        "retention_policy": "rolling local research forecast archive",
+        "processing_chain": ["ECMWF Open", "RISICO v2025", "COG conversion", "dashboard"],
+    },
+    "RISICO Lebanon Daily Persistent DFMC": {
+        "product_key": "risico-daily-persistent-dfmc",
+        "hazard_family": "fire",
+        "pipeline_type": "derived",
+        "generation_mode": "scheduled-after-model",
+        "update_cadence": "daily persistence, refreshed every 6 h",
+        "retention_policy": "rolling local research forecast archive",
+        "processing_chain": ["RISICO v2025 DFMC", "lower 25th-percentile tail mean", "COG", "dashboard"],
+    },
+    "RISICO Lebanon Daily Persistent ROS": {
+        "product_key": "risico-daily-persistent-ros",
+        "hazard_family": "fire",
+        "pipeline_type": "derived",
+        "generation_mode": "scheduled-after-model",
+        "update_cadence": "daily persistence, refreshed every 6 h",
+        "retention_policy": "rolling local research forecast archive",
+        "processing_chain": ["RISICO v2025 ROS", "upper 75th-percentile tail mean", "COG", "dashboard"],
+    },
+    "RISICO Lebanon Daily Persistent FLI": {
+        "product_key": "risico-daily-persistent-fli",
+        "hazard_family": "fire",
+        "pipeline_type": "derived",
+        "generation_mode": "scheduled-after-model",
+        "update_cadence": "daily persistence, refreshed every 6 h",
+        "retention_policy": "rolling local research forecast archive",
+        "processing_chain": ["RISICO v2025 FLI", "upper 75th-percentile tail mean", "COG", "dashboard"],
+    },
+    "RISICO Lebanon Daily Persistent Wind-Topography Effect": {
+        "product_key": "risico-daily-persistent-wind-topography",
+        "hazard_family": "fire",
+        "pipeline_type": "derived",
+        "generation_mode": "scheduled-after-model",
+        "update_cadence": "daily persistence, refreshed every 6 h",
+        "retention_policy": "rolling local research forecast archive",
+        "processing_chain": ["RISICO v2025 W", "upper 75th-percentile tail mean", "COG", "dashboard"],
+    },
+    "CNRS Lebanon Fire Danger": {
+        "product_key": "cnrs-fire-danger",
+        "hazard_family": "fire",
+        "pipeline_type": "derived",
+        "generation_mode": "scheduled",
+        "update_cadence": "3-hourly forecast, refreshed every 6 h",
+        "retention_policy": "rolling CNRS research forecast archive",
+        "processing_chain": ["ECMWF Open", "RISICO-2023", "CNRS research calibration", "COG", "dashboard"],
+        "alert_thresholds": ["low", "moderate", "high", "very high", "extreme"],
+    },
+    "CNRS Lebanon Operational Fire Danger Class": {
+        "product_key": "cnrs-fire-class",
+        "hazard_family": "fire",
+        "pipeline_type": "derived",
+        "generation_mode": "scheduled",
+        "update_cadence": "3-hourly forecast, refreshed every 6 h",
+        "retention_policy": "rolling CNRS research forecast archive",
+        "processing_chain": ["CNRS fire danger", "five-class interpretation", "COG", "dashboard"],
+        "alert_thresholds": ["1 low", "2 moderate", "3 high", "4 very high", "5 extreme"],
+    },
+    "CNRS Lebanon Governorate Fire Danger": {
+        "product_key": "cnrs-fire-governorate",
+        "hazard_family": "fire",
+        "pipeline_type": "derived",
+        "generation_mode": "scheduled-after-model",
+        "update_cadence": "3-hourly forecast, refreshed every 6 h",
+        "retention_policy": "rolling governorate aggregate archive",
+        "processing_chain": ["CNRS fire danger", "geoBoundaries ADM1", "P90 aggregation", "COG", "dashboard"],
+    },
+    "CNRS Lebanon Daily Maximum Fire Danger": {
+        "product_key": "cnrs-fire-daily-max",
+        "hazard_family": "fire",
+        "pipeline_type": "derived",
+        "generation_mode": "scheduled-after-model",
+        "update_cadence": "daily local-time slices, refreshed every 6 h",
+        "retention_policy": "rolling daily maximum archive",
+        "processing_chain": ["CNRS hourly fire danger", "Asia/Beirut daily maximum", "COG", "dashboard"],
+    },
 }
 
 
@@ -559,7 +701,18 @@ def _portrayal(product: dict[str, Any]) -> dict[str, str]:
 
     categorical = any(
         token in name
-        for token in ("snow", "land cover", "drought index", "cdi", "risk", "warning", "alert")
+        for token in (
+            "snow",
+            "land cover",
+            "drought index",
+            "cdi",
+            "risk",
+            "warning",
+            "alert",
+            " class",
+            "fireline intensity",
+            "ippf",
+        )
     )
     return {
         "layer_type": "DYNAMIC",
@@ -572,11 +725,11 @@ def _portrayal(product: dict[str, Any]) -> dict[str, str]:
 def _dataset_status_index() -> dict[str, dict[str, Any]]:
     rows = db.fetch_all(
         """
-        SELECT d.id, d.name, d.category, d.data_type, d.min_time, d.max_time, d.updated_at,
+        SELECT d.id, d.name, d.provider, d.category, d.data_type, d.min_time, d.max_time, d.updated_at,
                COUNT(a.id) AS asset_count
         FROM datasets d
         LEFT JOIN dataset_assets a ON a.dataset_id = d.id
-        GROUP BY d.id, d.name, d.category, d.data_type, d.min_time, d.max_time, d.updated_at
+        GROUP BY d.id, d.name, d.provider, d.category, d.data_type, d.min_time, d.max_time, d.updated_at
         """
     )
     return {row["name"]: row for row in rows}
@@ -585,8 +738,10 @@ def _dataset_status_index() -> dict[str, dict[str, Any]]:
 def list_product_definitions() -> list[dict[str, Any]]:
     status_index = _dataset_status_index()
     products: list[dict[str, Any]] = []
+    registered_names: set[str] = set()
 
     for source in _load_source_registry():
+        registered_names.add(source["name"])
         defaults = SOURCE_DEFAULTS.get(source["name"], {})
         dataset_state = status_index.get(source["name"])
         pipeline_status = _pipeline_status(source, dataset_state)
@@ -606,6 +761,27 @@ def list_product_definitions() -> list[dict[str, Any]]:
             "data_type": dataset_state["data_type"] if dataset_state else source.get("data_type", "raster"),
             "latest_time": dataset_state["max_time"] if dataset_state else None,
             "asset_count": int(dataset_state["asset_count"]) if dataset_state else 0,
+        }
+        item["portrayal"] = _portrayal(item)
+        products.append(item)
+
+    for name, defaults in SOURCE_DEFAULTS.items():
+        dataset_state = status_index.get(name)
+        if name in registered_names or not dataset_state:
+            continue
+        item = {
+            "name": name,
+            "provider": dataset_state["provider"],
+            "category": dataset_state["category"],
+            **defaults,
+            "product_key": defaults["product_key"],
+            "pipeline_status": "operational",
+            "available": int(dataset_state["asset_count"]) > 0,
+            "registered": True,
+            "dataset_id": dataset_state["id"],
+            "data_type": dataset_state["data_type"],
+            "latest_time": dataset_state["max_time"],
+            "asset_count": int(dataset_state["asset_count"]),
         }
         item["portrayal"] = _portrayal(item)
         products.append(item)

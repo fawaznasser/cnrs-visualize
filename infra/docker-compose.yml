@@ -66,13 +66,16 @@ services:
     build:
       context: ..
       dockerfile: backend/Dockerfile
+      secrets:
+        - local_ca
     env_file:
       - ../backend/.env
     environment:
       DATABASE_URL: postgresql://climate:climate@db:5432/climate
       REDIS_URL: redis://redis:6379/0
-      DEV_AUTH_BYPASS: "true"
-      JWT_SECRET: dev-secret
+      DEV_AUTH_BYPASS: ${DEV_AUTH_BYPASS:-false}
+      JWT_SECRET: ${JWT_SECRET:-dev-secret-change-before-use}
+      APP_USERS: ${APP_USERS:-}
       CACHE_TTL_SECONDS: "3600"
       REDIS_UPDATES_CHANNEL: updates
       DATA_DIR: /data
@@ -86,6 +89,7 @@ services:
         condition: service_completed_successfully
     volumes:
       - data_store:/data
+      - ../data/private/risico/lebanon_susceptibility:/app/data/private/risico/lebanon_susceptibility:ro
     ports:
       - "8001:8000"
     healthcheck:
@@ -97,19 +101,27 @@ services:
   worker:
     build:
       context: ..
-      dockerfile: backend/Dockerfile
+      dockerfile: infra/risico/Dockerfile
+      args:
+        RISICO_REPOSITORY_URL: ${RISICO_REPOSITORY_URL:-https://github.com/CIMAFoundation/risico-2023.git}
+        RISICO_COMMIT: ${RISICO_COMMIT:-7b3dff7ace2f56b2048a8f7e341966f7bdfd3ab5}
+      secrets:
+        - local_ca
     command: ["celery", "-A", "app.worker.celery_app", "worker", "-l", "info"]
     env_file:
       - ../backend/.env
     environment:
       DATABASE_URL: postgresql://climate:climate@db:5432/climate
       REDIS_URL: redis://redis:6379/0
-      DEV_AUTH_BYPASS: "true"
-      JWT_SECRET: dev-secret
+      DEV_AUTH_BYPASS: ${DEV_AUTH_BYPASS:-false}
+      JWT_SECRET: ${JWT_SECRET:-dev-secret-change-before-use}
+      APP_USERS: ${APP_USERS:-}
       CACHE_TTL_SECONDS: "3600"
       REDIS_UPDATES_CHANNEL: updates
       DATA_DIR: /data
       DOWNLOAD_ON_INGEST: "true"
+      RISICO_EXECUTABLE: /usr/local/bin/risico-2023
+      RISICO_COMMIT: ${RISICO_COMMIT:-7b3dff7ace2f56b2048a8f7e341966f7bdfd3ab5}
     depends_on:
       db:
         condition: service_healthy
@@ -119,6 +131,36 @@ services:
         condition: service_completed_successfully
     volumes:
       - data_store:/data
+      - ../data/private/risico/lebanon_susceptibility:/app/data/private/risico/lebanon_susceptibility:ro
+
+  scheduler:
+    build:
+      context: ..
+      dockerfile: infra/risico/Dockerfile
+      args:
+        RISICO_REPOSITORY_URL: ${RISICO_REPOSITORY_URL:-https://github.com/CIMAFoundation/risico-2023.git}
+        RISICO_COMMIT: ${RISICO_COMMIT:-7b3dff7ace2f56b2048a8f7e341966f7bdfd3ab5}
+      secrets:
+        - local_ca
+    command: ["celery", "-A", "app.worker.celery_app", "beat", "-l", "info"]
+    env_file:
+      - ../backend/.env
+    environment:
+      DATABASE_URL: postgresql://climate:climate@db:5432/climate
+      REDIS_URL: redis://redis:6379/0
+      DATA_DIR: /data
+      RISICO_EXECUTABLE: /usr/local/bin/risico-2023
+      RISICO_COMMIT: ${RISICO_COMMIT:-7b3dff7ace2f56b2048a8f7e341966f7bdfd3ab5}
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    volumes:
+      - data_store:/data
+      - ../data/private/risico/lebanon_susceptibility:/app/data/private/risico/lebanon_susceptibility:ro
 
   google_flood_refresher:
     build:
@@ -233,8 +275,8 @@ services:
       DOOR_ERA5_LAT_BOTTOM: "10.0"
       DOOR_ERA5_LAT_TOP: "43.0"
       DOOR_ERA5_LOOKBACK_DAYS: "7"
-      ERA5_CDS_URL: https://cds.climate.copernicus.eu/api
-      ERA5_CDS_KEY: ffcc5e48-c172-46de-a353-762cd6fda5df
+      ERA5_CDS_URL: ${ERA5_CDS_URL:-https://cds.climate.copernicus.eu/api}
+      ERA5_CDS_KEY: ${ERA5_CDS_KEY:-}
     depends_on:
       db:
         condition: service_healthy
@@ -374,8 +416,8 @@ services:
       DOOR_GSMAP_LAT_BOTTOM: "10.0"
       DOOR_GSMAP_LAT_TOP: "43.0"
       DOOR_GSMAP_LOOKBACK_HOURS: "48"
-      DOOR_GSMAP_FTP_USER: rainmap
-      DOOR_GSMAP_FTP_PASS: Niskur+1404
+      DOOR_GSMAP_FTP_USER: ${DOOR_GSMAP_FTP_USER:-}
+      DOOR_GSMAP_FTP_PASS: ${DOOR_GSMAP_FTP_PASS:-}
     depends_on:
       db:
         condition: service_healthy
@@ -558,3 +600,7 @@ volumes:
   postgres_data:
   nginx_cache:
   data_store:
+
+secrets:
+  local_ca:
+    file: ./risico/local-ca.crt

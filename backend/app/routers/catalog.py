@@ -289,7 +289,11 @@ def list_assets(
         where.append("time <= %(time)s")
         params["time"] = time
 
-    query = "SELECT * FROM dataset_assets WHERE " + " AND ".join(where) + " ORDER BY time DESC NULLS LAST"
+    query = (
+        "SELECT * FROM dataset_assets WHERE "
+        + " AND ".join(where)
+        + " ORDER BY time DESC NULLS LAST, model_run_time DESC NULLS LAST"
+    )
     if time:
         query += " LIMIT 1"
 
@@ -300,7 +304,7 @@ def list_assets(
 def get_tile_url(dataset_id: str, asset_id: str):
     asset = db.fetch_one(
         """
-        SELECT asset_type, uri
+        SELECT asset_type, uri, checksum
         FROM dataset_assets
         WHERE id = %(asset_id)s AND dataset_id = %(dataset_id)s
         """,
@@ -311,10 +315,14 @@ def get_tile_url(dataset_id: str, asset_id: str):
     if asset["asset_type"] != "raster_cog":
         raise HTTPException(status_code=400, detail="Not a raster asset")
 
-    titiler_base = os.getenv("TITILER_PUBLIC_BASE_URL", "http://localhost:8080/titiler")
+    titiler_base = os.getenv("TITILER_PUBLIC_BASE_URL", "/titiler")
     encoded = quote(asset["uri"], safe=":/")
+    revision = quote(str(asset.get("checksum") or asset_id), safe="")
     return {
-        "tile_url": f"{titiler_base}/tiles/WebMercatorQuad/{{z}}/{{x}}/{{y}}.png?url={encoded}"
+        "tile_url": (
+            f"{titiler_base}/cog/tiles/WebMercatorQuad/{{z}}/{{x}}/{{y}}.png"
+            f"?url={encoded}&_v={revision}"
+        )
     }
 
 

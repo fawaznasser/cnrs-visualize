@@ -1,0 +1,16 @@
+version: cnrs-fire-research-v1
+weights:
+  fuel_dryness: 0.30
+  rate_of_spread: 0.25
+  fireline_intensity: 0.25
+  meteorological_danger: 0.20
+normalization:
+  dffm_wet_percent: 35.0
+  dffm_dry_percent: 5.0
+  rate_of_spread_reference_m_h: 250.0
+  fireline_intensity_reference_kw_m: 2500.0
+  meteorological_index_reference: 4.0
+class_breaks: [20.0, 40.0, 60.0, 80.0]
+governorate_statistic: percentile_90
+daily_timezone: Asia/Beirut
+validation_status: research_unvalidated

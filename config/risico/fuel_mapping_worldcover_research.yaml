@@ -1,0 +1,20 @@
+profile: worldcover_research_v1
+status: research_unvalidated
+source: ESA WorldCover 2021 v200
+parameter_table: vegetation_risico_2025_research.txt
+notes: >-
+  Broad semantic crosswalk for research evaluation only. It is not a locally
+  calibrated Lebanese fuel map and must not be used as an official warning
+  product without field validation by wildfire and forestry specialists.
+classes:
+  - {source_land_cover_class: 10, source_description: Tree cover, mapping_note: Broadleaf baseline because WorldCover does not encode tree species, risico_fuel_class: B2, fuel_description: Medium broadleaf fuel, parameter_source: Perello et al. 2025 RISICO fuel table, confidence_level: low, validation_status: research_assumption}
+  - {source_land_cover_class: 20, source_description: Shrubland, mapping_note: Generic Mediterranean shrub baseline, risico_fuel_class: S2, fuel_description: Medium shrub fuel, parameter_source: Perello et al. 2025 RISICO fuel table, confidence_level: medium, validation_status: research_assumption}
+  - {source_land_cover_class: 30, source_description: Grassland, mapping_note: Generic grass baseline, risico_fuel_class: G2, fuel_description: Medium grass fuel, parameter_source: Perello et al. 2025 RISICO fuel table, confidence_level: medium, validation_status: research_assumption}
+  - {source_land_cover_class: 40, source_description: Cropland, mapping_note: Seasonal crop residue approximated as grass fuel, risico_fuel_class: G2, fuel_description: Medium grass fuel, parameter_source: Perello et al. 2025 RISICO fuel table, confidence_level: low, validation_status: research_assumption}
+  - {source_land_cover_class: 50, source_description: Built-up, risico_fuel_class: null, fuel_description: Excluded non-fuel, parameter_source: ESA WorldCover class definition, confidence_level: high, validation_status: excluded_non_fuel}
+  - {source_land_cover_class: 60, source_description: Bare or sparse vegetation, risico_fuel_class: null, fuel_description: Excluded non-fuel, parameter_source: ESA WorldCover class definition, confidence_level: medium, validation_status: excluded_non_fuel}
+  - {source_land_cover_class: 70, source_description: Snow and ice, risico_fuel_class: null, fuel_description: Excluded non-fuel, parameter_source: ESA WorldCover class definition, confidence_level: high, validation_status: excluded_non_fuel}
+  - {source_land_cover_class: 80, source_description: Permanent water bodies, risico_fuel_class: null, fuel_description: Excluded non-fuel, parameter_source: ESA WorldCover class definition, confidence_level: high, validation_status: excluded_non_fuel}
+  - {source_land_cover_class: 90, source_description: Herbaceous wetland, risico_fuel_class: null, fuel_description: Excluded pending local fuel validation, parameter_source: ESA WorldCover class definition, confidence_level: low, validation_status: excluded_non_fuel}
+  - {source_land_cover_class: 95, source_description: Mangroves, risico_fuel_class: null, fuel_description: Excluded pending local fuel validation, parameter_source: ESA WorldCover class definition, confidence_level: low, validation_status: excluded_non_fuel}
+  - {source_land_cover_class: 100, source_description: Moss and lichen, mapping_note: Sparse class excluded from Lebanon research baseline, risico_fuel_class: null, fuel_description: Excluded non-fuel, parameter_source: ESA WorldCover class definition, confidence_level: low, validation_status: excluded_non_fuel}

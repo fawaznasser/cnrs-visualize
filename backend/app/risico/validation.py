@@ -1,0 +1,495 @@
+from __future__ import annotations
+
+import json
+from collections import defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import rasterio
+import xarray as xr
+from psycopg.types.json import Json
+from rasterio.transform import rowcol
+from shapely.geometry import Point, shape
+from shapely.ops import unary_union
+
+from app import db
+from app.risico.config import get_risico_settings
+from app.risico.firms import FireDetection, cluster_detections
+from app.risico.storage import sha256_file
+
+
+REQUIRED_PRODUCTS = {
+    "RISICO Local Dead Fine Fuel Moisture": ("dffm", 0.0, 100.0),
+    "RISICO Local Meteorological Fire Danger": ("meteoIndex2", 0.0, 100.0),
+    "RISICO Local Potential Fireline Intensity": ("I", 0.0, None),
+    "RISICO Local Potential Rate of Spread": ("V", 0.0, None),
+    "RISICO Local Wind-Topography Effect": ("W", 0.0, 7.0),
+    "RISICO Lebanon Daily Persistent DFMC": ("dffm_daily_persistent", 0.0, 100.0),
+    "RISICO Lebanon Daily Persistent FLI": ("I_daily_persistent", 0.0, None),
+    "RISICO Lebanon Daily Persistent ROS": ("V_daily_persistent", 0.0, None),
+    "RISICO Lebanon Daily Persistent Wind-Topography Effect": (
+        "W_daily_persistent",
+        0.0,
+        7.0,
+    ),
+}
+
+
+def _check(name: str, status: str, message: str, **details: Any) -> dict:
+    return {
+        "name": name,
+        "status": status,
+        "message": message,
+        "details": details,
+    }
+
+
+def _asset_path(uri: str) -> Path:
+    if not uri.startswith("file://"):
+        raise ValueError(f"Only local COG assets can be validated, got {uri}")
+    return Path(uri.removeprefix("file://"))
+
+
+def _overall_status(checks: list[dict]) -> str:
+    statuses = {check["status"] for check in checks}
+    if "red" in statuses:
+        return "red"
+    if "yellow" in statuses:
+        return "yellow"
+    if statuses == {"grey"}:
+        return "grey"
+    return "green"
+
+
+def _sample_fireline(asset: dict, longitude: float, latitude: float) -> float | None:
+    path = _asset_path(asset["uri"])
+    with rasterio.open(path) as source:
+        row, column = rowcol(source.transform, longitude, latitude)
+        if row < 0 or column < 0 or row >= source.height or column >= source.width:
+            return None
+        value = float(source.read(1, window=((row, row + 1), (column, column + 1)))[0, 0])
+        if value == source.nodata or not np.isfinite(value):
+            return None
+        return value
+
+
+def _confidence_is_usable(value: str | None) -> bool:
+    if value is None or not str(value).strip():
+        return True
+    normalized = str(value).strip().lower()
+    if normalized in {"l", "low"}:
+        return False
+    if normalized in {"n", "nominal", "h", "high"}:
+        return True
+    try:
+        return float(normalized) >= 30.0
+    except ValueError:
+        return True
+
+
+def _load_lebanon_boundary():
+    settings = get_risico_settings()
+    boundary_path = settings.data_root / "raw" / "boundaries" / "geoBoundaries-LBN-ADM1.geojson"
+    payload = json.loads(boundary_path.read_text(encoding="utf-8"))
+    geometries = [shape(feature["geometry"]) for feature in payload.get("features", [])]
+    if not geometries:
+        raise ValueError(f"Lebanon boundary has no geometries: {boundary_path}")
+    return unary_union(geometries), boundary_path
+
+
+def _independent_incidents(detections: list[dict]) -> list[dict]:
+    settings = get_risico_settings()
+    fire_detections = [
+        FireDetection(
+            latitude=detection["latitude"],
+            longitude=detection["longitude"],
+            acquired_at=detection["acquired_at"],
+            satellite=detection["satellite"],
+            confidence=detection["confidence"],
+            fire_radiative_power=detection["fire_radiative_power"],
+            day_night=detection["day_night"],
+            source=detection["source"],
+            raw_properties=detection["raw_properties"],
+        )
+        for detection in detections
+    ]
+    clusters = cluster_detections(
+        fire_detections,
+        distance_km=settings.firms_cluster_distance_km,
+        hours=settings.firms_cluster_hours,
+    )
+    incidents = []
+    for cluster in clusters:
+        first = min(cluster, key=lambda item: item.acquired_at)
+        incidents.append(
+            {
+                "acquired_at": first.acquired_at,
+                "longitude": sum(item.longitude for item in cluster) / len(cluster),
+                "latitude": sum(item.latitude for item in cluster) / len(cluster),
+                "source": "+".join(sorted({item.source for item in cluster})),
+                "detection_count": len(cluster),
+            }
+        )
+    return incidents
+
+
+def _sample_archived_fireline(
+    fields: list[dict],
+    detections: list[dict],
+) -> list[dict]:
+    cache: dict[tuple[str, datetime], tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    samples = []
+    for detection in detections:
+        candidates = [
+            field
+            for field in fields
+            if abs((field["valid_time"] - detection["acquired_at"]).total_seconds()) <= 90 * 60
+        ]
+        for field in candidates:
+            path = _asset_path(field["asset_uri"])
+            cache_key = (str(path), field["valid_time"])
+            if cache_key not in cache:
+                with xr.open_dataset(path) as source:
+                    time_value = np.datetime64(field["valid_time"].replace(tzinfo=None))
+                    layer = source[field["variable_name"]].sel(time=time_value, method="nearest")
+                    cache[cache_key] = (
+                        np.asarray(layer.values, dtype="float32"),
+                        np.asarray(layer["latitude"].values, dtype="float64"),
+                        np.asarray(layer["longitude"].values, dtype="float64"),
+                    )
+            values, latitudes, longitudes = cache[cache_key]
+            row = int(np.abs(latitudes - detection["latitude"]).argmin())
+            column = int(np.abs(longitudes - detection["longitude"]).argmin())
+            value = float(values[row, column])
+            valid = values[np.isfinite(values) & (values > -9990)]
+            if not np.isfinite(value) or value <= -9990 or valid.size == 0:
+                value = None
+                percentile = None
+            else:
+                percentile = float(np.mean(valid <= value) * 100.0)
+            samples.append(
+                {
+                    "acquired_at": detection["acquired_at"].isoformat(),
+                    "source": detection["source"],
+                    "model_run_time": field["model_run_time"].isoformat(),
+                    "valid_time": field["valid_time"].isoformat(),
+                    "lead_time_hours": field["lead_time_hours"],
+                    "fireline_intensity_kw_m": value,
+                    "within_field_percentile": percentile,
+                }
+            )
+    return samples
+
+
+def validate_risico_products(*, minimum_detections: int = 30, persist: bool = True) -> dict:
+    assets = db.fetch_all(
+        """
+        SELECT d.name AS dataset_name, a.variable_key, a.time, a.uri, a.checksum
+        FROM dataset_assets a
+        JOIN datasets d ON d.id = a.dataset_id
+        WHERE d.name ILIKE 'RISICO%%'
+        ORDER BY d.name, a.time
+        """
+    )
+    checks: list[dict] = []
+    by_product: dict[str, list[dict]] = defaultdict(list)
+    for asset in assets:
+        by_product[asset["dataset_name"]].append(asset)
+
+    missing_products = sorted(set(REQUIRED_PRODUCTS) - set(by_product))
+    checks.append(
+        _check(
+            "required_products",
+            "red" if missing_products else "green",
+            "All nine RISICO products are published" if not missing_products else "Required RISICO products are missing",
+            missing=missing_products,
+            published=len(set(by_product) & set(REQUIRED_PRODUCTS)),
+            required=len(REQUIRED_PRODUCTS),
+        )
+    )
+
+    corrupt: list[str] = []
+    checksum_failures: list[str] = []
+    range_failures: list[dict] = []
+    grid_by_time: dict[datetime, set[tuple]] = defaultdict(set)
+    valid_assets = 0
+    for product, product_assets in by_product.items():
+        definition = REQUIRED_PRODUCTS.get(product)
+        if definition is None:
+            continue
+        variable_key, minimum, maximum = definition
+        for asset in product_assets:
+            path = _asset_path(asset["uri"])
+            try:
+                if not path.exists():
+                    raise FileNotFoundError(path)
+                if asset["checksum"] and sha256_file(path) != asset["checksum"]:
+                    checksum_failures.append(str(path))
+                with rasterio.open(path) as source:
+                    if source.crs is None or source.crs.to_epsg() != 4326:
+                        raise ValueError(f"unexpected CRS {source.crs}")
+                    values = source.read(1, masked=True).compressed()
+                    if values.size == 0:
+                        raise ValueError("no valid pixels")
+                    actual_min = float(np.min(values))
+                    actual_max = float(np.max(values))
+                    invalid = actual_min < minimum or (maximum is not None and actual_max > maximum)
+                    if invalid:
+                        range_failures.append(
+                            {
+                                "product": product,
+                                "time": asset["time"].isoformat(),
+                                "minimum": actual_min,
+                                "maximum": actual_max,
+                                "expected": [minimum, maximum],
+                            }
+                        )
+                    if product.startswith("RISICO Local"):
+                        grid_by_time[asset["time"]].add(
+                            (
+                                source.width,
+                                source.height,
+                                tuple(round(value, 10) for value in source.transform[:6]),
+                            )
+                        )
+                if asset["variable_key"] != variable_key:
+                    raise ValueError(
+                        f"variable key {asset['variable_key']} does not match {variable_key}"
+                    )
+                valid_assets += 1
+            except Exception as exc:  # Report every bad asset instead of aborting QA.
+                corrupt.append(f"{path}: {exc}")
+
+    checks.append(
+        _check(
+            "raster_integrity",
+            "red" if corrupt else "green",
+            f"{valid_assets} raster assets open correctly" if not corrupt else "One or more raster assets failed validation",
+            corrupt_count=len(corrupt),
+            examples=corrupt[:10],
+        )
+    )
+    checks.append(
+        _check(
+            "checksum_integrity",
+            "red" if checksum_failures else "green",
+            "All stored checksums match the COG files" if not checksum_failures else "COG checksum mismatches detected",
+            mismatch_count=len(checksum_failures),
+            examples=checksum_failures[:10],
+        )
+    )
+    checks.append(
+        _check(
+            "physical_ranges",
+            "red" if range_failures else "green",
+            "All values satisfy configured physical constraints" if not range_failures else "Values outside configured physical constraints detected",
+            failure_count=len(range_failures),
+            examples=range_failures[:10],
+        )
+    )
+
+    misaligned_times = [time.isoformat() for time, grids in grid_by_time.items() if len(grids) > 1]
+    checks.append(
+        _check(
+            "cross_product_grid_alignment",
+            "red" if misaligned_times else "green",
+            "All local products share one grid at each valid time" if not misaligned_times else "Local products use different grids at the same valid time",
+            misaligned_timestamps=misaligned_times[:20],
+        )
+    )
+
+    timeline_failures = []
+    for product, product_assets in by_product.items():
+        if not product.startswith("RISICO Local"):
+            continue
+        times = sorted({asset["time"] for asset in product_assets})
+        gaps = [
+            int((later - earlier).total_seconds() // 3600)
+            for earlier, later in zip(times, times[1:])
+            if int((later - earlier).total_seconds() // 3600) != 3
+        ]
+        if gaps:
+            timeline_failures.append({"product": product, "unexpected_gap_hours": gaps[:20]})
+    checks.append(
+        _check(
+            "three_hour_timeline",
+            "yellow" if timeline_failures else "green",
+            "Local forecast products form a continuous three-hour timeline" if not timeline_failures else "Unexpected local forecast gaps detected",
+            failures=timeline_failures,
+        )
+    )
+
+    detections = db.fetch_all(
+        """
+        SELECT acquired_at, ST_X(geom) AS longitude, ST_Y(geom) AS latitude,
+               source, satellite, confidence, fire_radiative_power, day_night,
+               raw_properties
+        FROM fire_detections
+        ORDER BY acquired_at
+        """
+    )
+    usable_detections = [
+        detection
+        for detection in detections
+        if _confidence_is_usable(detection["confidence"])
+        and str(detection["raw_properties"].get("type", "0")) in {"", "0"}
+    ]
+    boundary, boundary_path = _load_lebanon_boundary()
+    lebanon_detections = [
+        detection
+        for detection in usable_detections
+        if boundary.covers(Point(detection["longitude"], detection["latitude"]))
+    ]
+    incidents = _independent_incidents(lebanon_detections)
+    fireline_assets = by_product.get("RISICO Local Potential Fireline Intensity", [])
+    sampled = []
+    for detection in incidents:
+        candidates = [
+            asset
+            for asset in fireline_assets
+            if abs((asset["time"] - detection["acquired_at"]).total_seconds()) <= 3 * 3600
+        ]
+        if not candidates:
+            continue
+        asset = min(candidates, key=lambda item: abs(item["time"] - detection["acquired_at"]))
+        value = _sample_fireline(asset, detection["longitude"], detection["latitude"])
+        sampled.append(
+            {
+                "acquired_at": detection["acquired_at"].isoformat(),
+                "source": detection["source"],
+                "fireline_time": asset["time"].isoformat(),
+                "fireline_intensity_kw_m": value,
+            }
+        )
+    observation_status = "green" if len(sampled) >= minimum_detections else "yellow"
+    checks.append(
+        _check(
+            "independent_fire_observations",
+            observation_status,
+            (
+                "Minimum independent observation sample reached"
+                if observation_status == "green"
+                else "Insufficient independent fire detections for a defensible skill score"
+            ),
+            available_detections=len(detections),
+            quality_filtered_detections=len(usable_detections),
+            lebanon_detections=len(lebanon_detections),
+            independent_incidents=len(incidents),
+            boundary_source=str(boundary_path),
+            sampled_detections=len(sampled),
+            minimum_required=minimum_detections,
+            samples=sampled[:20],
+        )
+    )
+
+    archived_fields = db.fetch_all(
+        """
+        SELECT model_run_time, valid_time, lead_time_hours, variable_name, asset_uri
+        FROM forecast_fields
+        WHERE source_provider = 'CNRS Lebanon'
+          AND source_product = 'RISICO-2023 Local Research'
+          AND variable_name = 'I'
+        ORDER BY model_run_time, valid_time
+        """
+    )
+    lead_samples = _sample_archived_fireline(archived_fields, incidents)
+    lead_summary = []
+    for lead_time in sorted({sample["lead_time_hours"] for sample in lead_samples}):
+        values = [
+            sample["fireline_intensity_kw_m"]
+            for sample in lead_samples
+            if sample["lead_time_hours"] == lead_time
+            and sample["fireline_intensity_kw_m"] is not None
+        ]
+        percentiles = [
+            sample["within_field_percentile"]
+            for sample in lead_samples
+            if sample["lead_time_hours"] == lead_time
+            and sample["within_field_percentile"] is not None
+        ]
+        lead_summary.append(
+            {
+                "lead_time_hours": lead_time,
+                "sample_count": len(values),
+                "median_fireline_intensity_kw_m": float(np.median(values)) if values else None,
+                "hit_rate_at_86_kw_m": float(np.mean(np.asarray(values) >= 86)) if values else None,
+                "hit_rate_at_345_kw_m": float(np.mean(np.asarray(values) >= 345)) if values else None,
+                "median_within_field_percentile": float(np.median(percentiles)) if percentiles else None,
+            }
+        )
+    checks.append(
+        _check(
+            "lead_time_fire_detection_diagnostic",
+            "yellow",
+            "Preliminary case-only diagnostic; non-fire controls and more incidents are required for skill scores",
+            summaries=lead_summary,
+            samples=lead_samples[:50],
+        )
+    )
+    checks.append(
+        _check(
+            "local_calibration",
+            "yellow",
+            "Fuel crosswalk and warning thresholds still require Lebanese field and incident validation",
+            required_evidence=[
+                "historical fire perimeters or incident locations",
+                "local fuel-model survey",
+                "station weather comparison",
+                "seasonal hindcast covering fire and non-fire days",
+            ],
+        )
+    )
+
+    status = _overall_status(checks)
+    times = [asset["time"] for asset in assets if asset["time"] is not None]
+    report = {
+        "component": "CNRS Lebanon:RISICO scientific validation",
+        "status": status,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "first_product_time": min(times).isoformat() if times else None,
+        "last_product_time": max(times).isoformat() if times else None,
+        "asset_count": len(assets),
+        "checks": checks,
+        "interpretation": (
+            "Structurally valid, but not yet scientifically calibrated for official warning decisions."
+            if status == "yellow"
+            else "Validation failed; inspect red checks before operational use."
+            if status == "red"
+            else "Validation checks passed."
+        ),
+    }
+    if persist:
+        db.execute(
+            """
+            INSERT INTO quality_reports (
+                component, status, last_source_time, missing_timestep_count,
+                corrupt_file_count, published_product_count, checks, details
+            ) VALUES (
+                %(component)s, %(status)s, %(last_time)s, %(missing)s,
+                %(corrupt)s, %(published)s, %(checks)s, %(details)s
+            )
+            """,
+            {
+                "component": report["component"],
+                "status": status,
+                "last_time": max(times) if times else None,
+                "missing": sum(
+                    len(item["details"].get("failures", []))
+                    for item in checks
+                    if item["name"] == "three_hour_timeline"
+                ),
+                "corrupt": len(corrupt) + len(checksum_failures),
+                "published": len(assets),
+                "checks": Json(checks),
+                "details": Json(
+                    {
+                        "interpretation": report["interpretation"],
+                        "first_product_time": report["first_product_time"],
+                        "minimum_detection_sample": minimum_detections,
+                    }
+                ),
+            },
+        )
+    return report

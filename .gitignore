@@ -5,5 +5,10 @@ backend/**/__pycache__/
 *.pyc
 .env
 backend/.env
+*.har
+*.part
+*cookies*.json
+data/private/
+infra/risico/local-ca.crt
 .DS_Store
 Thumbs.db
