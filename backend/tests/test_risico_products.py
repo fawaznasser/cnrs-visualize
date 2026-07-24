@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from app.risico.products import FireProductKey, get_product, product_list
 
 
@@ -12,3 +14,8 @@ def test_aggregates_declare_their_upstream_product():
     assert get_product("risico-libano-aggr").source_product == FireProductKey.RISICO_LIBANO
     assert get_product("risicolebanon-aggr").source_product == FireProductKey.RISICOLEBANON
     assert get_product("risico-libano-aggr").aggregation.timezone == "Asia/Beirut"
+
+
+def test_run_completion_merges_jsonb_metadata():
+    source = Path("app/risico/run_tracking.py").read_text(encoding="utf-8")
+    assert "metadata = metadata || %(metadata)s::jsonb" in source

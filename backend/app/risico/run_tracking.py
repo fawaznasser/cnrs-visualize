@@ -197,7 +197,7 @@ def finish_product_run(
         UPDATE wildfire_product_runs
         SET status = %(status)s, completed_at = now(), output_count = %(output_count)s,
             quality_status = %(quality_status)s, quality_checks = %(quality_checks)s,
-            metadata = metadata || %(metadata)s
+            metadata = metadata || %(metadata)s::jsonb
         WHERE id = %(run_id)s
         """,
         {
