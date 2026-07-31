@@ -1,0 +1,90 @@
+version: public-inputs-v1
+generated_for: CNRS Lebanon local RISICO reconstruction
+scientific_status: inputs_public_model_calibration_not_cima_equivalent
+
+sources:
+  - id: cima-risicolibano-ippf
+    role: authoritative_calibration_target_and_operational_reference
+    endpoint: https://dds.cimafoundation.org/dds/wcs
+    protocol: OGC WCS 2.0.1
+    access: public
+    integrated: true
+    notes: Numerical IPPF coverage; never relabel a local reconstruction as this product.
+
+  - id: risico-engine
+    role: scientific_model_engine
+    endpoint: https://github.com/CIMAFoundation/risico-2023
+    release: v1.0.6
+    commit: 7b3dff7ace2f56b2048a8f7e341966f7bdfd3ab5
+    license: EUPL-1.2
+    access: public
+    integrated: true
+
+  - id: ecmwf-open-data
+    role: operational_meteorological_forcing
+    endpoint: https://data.ecmwf.int/forecasts/
+    documentation: https://www.ecmwf.int/en/forecasts/datasets/open-data
+    access: public
+    integrated: true
+    limitations: Rolling archive; retain every normalized run locally for replay.
+
+  - id: esa-worldcover-2021-v200
+    role: public_land_cover_fallback
+    endpoint: s3://esa-worldcover/v200/2021/map/
+    documentation: https://esa-worldcover.org/en/data-access
+    resolution_meters: 10
+    access: public
+    integrated: true
+    limitations: Land cover is not a calibrated RISICO fuel model.
+
+  - id: copernicus-dem-glo30
+    role: elevation_slope_aspect
+    endpoint: s3://copernicus-dem-30m/
+    documentation: https://dataspace.copernicus.eu/explore-data/data-collections/copernicus-contributing-missions/collections-description/COP-DEM
+    resolution_meters: 30
+    access: public
+    integrated: true
+
+  - id: nasa-firms
+    role: independent_active_fire_validation
+    endpoint: https://firms.modaps.eosdis.nasa.gov/api/area/csv/
+    documentation: https://firms.modaps.eosdis.nasa.gov/active_fire/
+    access: api_key
+    integrated: true
+    limitations: Detection observations validate events, not exact fireline intensity.
+
+  - id: sentinel-2-l2a
+    role: vegetation_state_candidate
+    documentation: https://documentation.dataspace.copernicus.eu/APIs/SentinelHub/Data/S2L2A.html
+    access: copernicus_dataspace_account
+    integrated: false
+    missing_work: Cloud-screened NDVI or NDWI time-series calibration and validation.
+
+  - id: jrc-global-surface-water
+    role: permanent_water_exclusion_mask
+    endpoint: https://global-surface-water.appspot.com/download
+    dataset: occurrence
+    release: v1.4-2021
+    occurrence_threshold_percent: 50
+    resolution_meters: 30
+    access: public
+    integrated: true
+    processing: nearest-neighbour alignment to the model land-cover grid
+    attribution: EC JRC/Google
+    limitations: Static historical occurrence mask; not a live river or flood extent.
+
+private_or_unpublished_components:
+  - Lebanon operational vegetation/fuel parameter table used by CIMA
+  - CIMA seasonal PPF field and fitting methodology
+  - Operational warm-state initialization and spin-up history
+  - Exact weather preprocessing and bias correction
+  - Operational quality-control thresholds and overrides
+
+promotion_gate:
+  minimum_exact_pairs_per_stable_season: 3
+  maximum_pair_median_factor_ratio: 2.0
+  required_validation:
+    - withheld CIMA numeric frames
+    - coverage and class agreement
+    - event validation against FIRMS
+    - independent summer and winter periods

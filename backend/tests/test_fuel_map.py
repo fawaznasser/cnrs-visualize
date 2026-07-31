@@ -14,12 +14,7 @@ from app.risico.fuel_map import (
 
 
 def _config_path() -> Path:
-    roots = (Path(__file__).resolve().parents[2], Path(__file__).resolve().parents[1])
-    return next(
-        root / "config" / "risico" / "fuel_mapping_worldcover_research.yaml"
-        for root in roots
-        if (root / "config" / "risico" / "fuel_mapping_worldcover_research.yaml").exists()
-    )
+    return Path(__file__).resolve().parent / "fixtures" / "worldcover_fuel_mapping.yaml"
 
 
 def _write_raster(path: Path, values: np.ndarray) -> None:

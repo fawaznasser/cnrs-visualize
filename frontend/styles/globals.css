@@ -814,6 +814,68 @@ body {
   color: #d7e6f5;
 }
 
+.aggregate-dimension-control {
+  margin-top: 10px;
+  padding: 11px 12px;
+  border: 1px solid rgba(45, 212, 191, 0.3);
+  border-radius: 5px;
+  background:
+    linear-gradient(135deg, rgba(20, 184, 166, 0.11), transparent 56%),
+    rgba(2, 10, 18, 0.58);
+  display: grid;
+  gap: 10px;
+}
+
+.aggregate-dimension-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  color: #72f3d3;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.aggregate-dimension-heading span:last-child {
+  color: var(--muted);
+  font-size: 9px;
+  font-weight: 500;
+}
+
+.aggregate-dimension-field {
+  display: grid;
+  gap: 5px;
+}
+
+.aggregate-dimension-field > span {
+  color: #9fb7cc;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.aggregate-dimension-field select {
+  width: 100%;
+  min-height: 38px;
+  padding: 8px 32px 8px 10px;
+  border: 1px solid rgba(82, 164, 216, 0.28);
+  border-radius: 4px;
+  background: #071522;
+  color: #e8f4ff;
+  font-size: 12px;
+}
+
+.aggregate-dimension-field select:focus {
+  border-color: rgba(45, 212, 191, 0.72);
+  outline: 2px solid rgba(45, 212, 191, 0.12);
+}
+
+.aggregate-dimension-status {
+  color: #79a0bd;
+  font-size: 10px;
+}
+
 /* ── Opacity slider ────────────────────────────── */
 .active-info-box.active-info-authoritative {
   border-color: rgba(45, 212, 191, 0.34);
@@ -4186,6 +4248,86 @@ button {
   width: min(330px, calc(100vw - 28px));
 }
 
+.legend.legend-risico-aggr {
+  width: min(430px, calc(100vw - 48px));
+  min-width: 0;
+  max-width: min(430px, calc(100vw - 48px));
+}
+
+.legend.legend-risico-classified {
+  width: min(230px, calc(100vw - 32px));
+  min-width: 0;
+  max-width: min(230px, calc(100vw - 32px));
+}
+
+.legend-risico-classified-table {
+  width: 112px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.56);
+  background: #000;
+  color: #050505;
+  font-family: Arial, sans-serif;
+  font-size: 13px;
+  line-height: 1;
+}
+
+.legend-risico-classified-unit,
+.legend-risico-classified-row {
+  display: flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 3px;
+  white-space: nowrap;
+}
+
+.legend-risico-classified-unit {
+  background: #cfd2d3;
+  color: #111;
+}
+
+.legend-risico-classified-row {
+  color: #000;
+  font-weight: 500;
+}
+
+.legend-risico-classified-nodata {
+  height: 31px;
+  background: #000;
+}
+
+.legend-risico-aggr-grid {
+  display: grid;
+  gap: 4px;
+  margin-top: 10px;
+  padding: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.2);
+}
+
+.legend-risico-aggr-row {
+  display: grid;
+  grid-template-columns: 28px minmax(90px, 0.8fr) minmax(130px, 1fr);
+  align-items: center;
+  min-height: 26px;
+  color: #c9d8e6;
+  font-size: 10px;
+}
+
+.legend-risico-aggr-row strong {
+  color: #f4f8fb;
+  font-size: 11px;
+  letter-spacing: 0.02em;
+}
+
+.legend-risico-aggr-swatch {
+  width: 24px;
+  height: 24px;
+  border: 1px solid rgba(255, 255, 255, 0.48);
+  border-radius: 2px;
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.18);
+}
+
 .legend-static-classes {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -4238,5 +4380,9 @@ button {
   .precision-actions span {
     grid-column: 1 / -1;
     text-align: left;
+  }
+
+  .legend-risico-aggr-row {
+    grid-template-columns: 28px minmax(82px, 0.8fr) minmax(100px, 1fr);
   }
 }

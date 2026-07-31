@@ -27,13 +27,13 @@ celery_app.conf.update(
             "task": "risico.ingest_firms",
             "schedule": 3600.0,
         },
-        "risico-cima-ippf-hourly": {
+        "risico-cima-reference-daily": {
             "task": "risico.ingest_cima_ippf",
-            "schedule": 3600.0,
+            "schedule": crontab(minute=10, hour=3),
         },
-        "risico-libano-aggr-hourly": {
-            "task": "risico.aggregate_libano",
-            "schedule": 3600.0,
+        "risico-cima-risicolebanon-daily": {
+            "task": "risico.ingest_cima_risicolebanon",
+            "schedule": crontab(minute=20, hour=3),
         },
         "risico-static-weekly": {
             "task": "risico.ingest_static_layers",
@@ -47,6 +47,10 @@ celery_app.conf.update(
         "risico-operational-six-hourly": {
             "task": "risico.run_operational_cycle",
             "schedule": crontab(minute=30, hour="*/6"),
+        },
+        "risico-libano-aggr-six-hourly": {
+            "task": "risico.aggregate_libano",
+            "schedule": crontab(minute=45, hour="*/6"),
         },
         "risicolebanon-aggr-six-hourly": {
             "task": "risico.aggregate_risicolebanon",

@@ -170,9 +170,14 @@ impl Grid for RegularGrid {
 pub struct IrregularGrid {
     pub nrows: usize,
     pub ncols: usize,
-    // pub lats: Array1<f32>,
-    // pub lons: Array1<f32>,
+    rectilinear_axes: Option<(Vec<f32>, Vec<f32>)>,
     tree: RTree<PointWithIndex>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BilinearSample {
+    pub indexes: [usize; 4],
+    pub weights: [f32; 4],
 }
 
 impl IrregularGrid {
@@ -182,14 +187,94 @@ impl IrregularGrid {
             .map(|(index, (lat, lon))| PointWithIndex::new([*lat, *lon], index))
             .collect::<Vec<_>>();
         let tree = RTree::bulk_load(points);
+        let rectilinear_axes = if nrows >= 2
+            && ncols >= 2
+            && lats.len() == nrows * ncols
+            && lons.len() == nrows * ncols
+        {
+            let latitude_axis = (0..nrows)
+                .map(|row| lats[row * ncols])
+                .collect::<Vec<_>>();
+            let longitude_axis = (0..ncols).map(|column| lons[column]).collect::<Vec<_>>();
+            let tolerance = 1e-5_f32;
+            let regular = (0..nrows).all(|row| {
+                (0..ncols).all(|column| {
+                    let index = row * ncols + column;
+                    (lats[index] - latitude_axis[row]).abs() <= tolerance
+                        && (lons[index] - longitude_axis[column]).abs() <= tolerance
+                })
+            });
+            regular.then_some((latitude_axis, longitude_axis))
+        } else {
+            None
+        };
 
         IrregularGrid {
             nrows,
             ncols,
-            // lats,
-            // lons,
+            rectilinear_axes,
             tree,
         }
+    }
+
+    fn bracket(axis: &[f32], value: f32) -> Option<(usize, usize, f32)> {
+        if axis.len() < 2 || !value.is_finite() {
+            return None;
+        }
+        axis.windows(2).enumerate().find_map(|(index, pair)| {
+            let first = pair[0];
+            let second = pair[1];
+            let inside = (value >= first && value <= second)
+                || (value <= first && value >= second);
+            if !inside || first == second {
+                return None;
+            }
+            Some((index, index + 1, (value - first) / (second - first)))
+        })
+    }
+
+    pub fn bilinear_sample(&self, lat: &f32, lon: &f32) -> Option<BilinearSample> {
+        let (latitude_axis, longitude_axis) = self.rectilinear_axes.as_ref()?;
+
+        let (row0, row1, row_weight) = Self::bracket(latitude_axis, *lat)?;
+        let (column0, column1, column_weight) = Self::bracket(longitude_axis, *lon)?;
+        let lower_row_weight = 1.0 - row_weight;
+        let lower_column_weight = 1.0 - column_weight;
+        Some(BilinearSample {
+            indexes: [
+                row0 * self.ncols + column0,
+                row0 * self.ncols + column1,
+                row1 * self.ncols + column0,
+                row1 * self.ncols + column1,
+            ],
+            weights: [
+                lower_row_weight * lower_column_weight,
+                lower_row_weight * column_weight,
+                row_weight * lower_column_weight,
+                row_weight * column_weight,
+            ],
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::IrregularGrid;
+    use ndarray::Array1;
+
+    #[test]
+    fn computes_bilinear_weights_for_a_rectilinear_mesh() {
+        let grid = IrregularGrid::new(
+            2,
+            2,
+            Array1::from(vec![33.0, 33.0, 34.0, 34.0]),
+            Array1::from(vec![35.0, 36.0, 35.0, 36.0]),
+        );
+
+        let sample = grid.bilinear_sample(&33.5, &35.5).unwrap();
+
+        assert_eq!(sample.indexes, [0, 1, 2, 3]);
+        assert_eq!(sample.weights, [0.25, 0.25, 0.25, 0.25]);
     }
 }
 

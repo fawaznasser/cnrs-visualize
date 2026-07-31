@@ -4,13 +4,33 @@ import numpy as np
 import rasterio
 from rasterio.transform import from_origin
 
-from app.risico.parity import _class_counts, _comparison, _raster_frame, _utc
+from app.risico.parity import _catalog_asset, _class_counts, _comparison, _raster_frame, _utc
 
 
 def test_utc_requires_an_explicit_offset():
     assert _utc("2026-07-21T09:00:00Z") == datetime(
         2026, 7, 21, 9, tzinfo=timezone.utc
     )
+
+
+def test_catalog_asset_casts_optional_dataset_name(monkeypatch):
+    captured = {}
+
+    def fetch_one(query, params):
+        captured["query"] = query
+        captured["params"] = params
+        return None
+
+    monkeypatch.setattr("app.risico.parity.db.fetch_one", fetch_one)
+
+    _catalog_asset(
+        dataset_id="4fcdeee4-887a-5f28-b5d5-c7eadc34e877",
+        run_time=_utc("2026-07-21T00:00:00Z"),
+        valid_time=_utc("2026-07-21T09:00:00Z"),
+    )
+
+    assert "%(dataset_name)s::text IS NULL" in captured["query"]
+    assert captured["params"]["dataset_name"] is None
 
 
 def test_comparison_reports_value_coverage_and_class_agreement():

@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import rasterio
@@ -23,6 +24,37 @@ class OfficialStaticInputs:
     grid_path: Path
     vegetation_path: Path
     cell_count: int
+
+
+def resolve_state_prefix(
+    *,
+    data_root: Path,
+    fuel_profile: str,
+    run_key: str,
+    mode: str,
+) -> Path:
+    """Keep unvalidated forecast states out of operational model cycles."""
+    if mode == "cold_start":
+        return (
+            data_root
+            / "state"
+            / "risico-cold-start"
+            / fuel_profile
+            / run_key
+            / "state0RISICO_"
+        )
+    if mode == "forecast_chain_experimental":
+        return (
+            data_root
+            / "state"
+            / "risico-experimental"
+            / fuel_profile
+            / "state0RISICO_"
+        )
+    raise PipelineError(
+        ErrorCategory.CONFIGURATION_ERROR,
+        f"Unsupported RISICO warm-state mode: {mode}",
+    )
 
 
 def mosaic_tiles(
@@ -257,16 +289,35 @@ def build_official_static_inputs(
 def write_official_config(
     *,
     static: OfficialStaticInputs,
+    ppf_path: Path | None = None,
     state_prefix: Path,
     output_directory: Path,
     config_path: Path,
     output_variables: tuple[str, ...],
     model_version: str = "v2025",
+    warm_state_hour: int = 0,
+    warm_state_lag_days: int = 1,
+    weather_spatial_sampling: Literal["nearest", "bilinear"] = "nearest",
 ) -> Path:
     if model_version not in {"legacy", "v2023", "v2025"}:
         raise PipelineError(
             ErrorCategory.CONFIGURATION_ERROR,
             f"Unsupported RISICO model version: {model_version}",
+        )
+    if not 0 <= warm_state_hour <= 23:
+        raise PipelineError(
+            ErrorCategory.CONFIGURATION_ERROR,
+            "RISICO warm_state_hour must be a UTC clock hour from 0 through 23",
+        )
+    if warm_state_lag_days < 1:
+        raise PipelineError(
+            ErrorCategory.CONFIGURATION_ERROR,
+            "RISICO warm_state_lag_days must be at least one day",
+        )
+    if weather_spatial_sampling not in {"nearest", "bilinear"}:
+        raise PipelineError(
+            ErrorCategory.CONFIGURATION_ERROR,
+            "RISICO weather spatial sampling must be nearest or bilinear",
         )
     output_directory.mkdir(parents=True, exist_ok=True)
     state_prefix.parent.mkdir(parents=True, exist_ok=True)
@@ -278,9 +329,9 @@ def write_official_config(
                 "cells_file_path": str(static.cells_path),
                 "vegetation_file": str(static.vegetation_path),
                 "warm_state_path": str(state_prefix),
-                "warm_state_hour": 24,
-                "warm_state_lag_days": 7,
-                "ppf_file": None,
+                "warm_state_hour": warm_state_hour,
+                "warm_state_lag_days": warm_state_lag_days,
+                "ppf_file": str(ppf_path) if ppf_path else None,
                 "output_types": [
                     {
                         "internal_name": "RISICO2023_LEBANON",
@@ -310,6 +361,7 @@ def write_official_config(
             "time_name": "time",
             "coords_dims": None,
             "time_units": None,
+            "spatial_sampling": weather_spatial_sampling,
             "variable_map": [
                 {"internal_name": "T", "name": "temperature_2m", "offset": 0},
                 {"internal_name": "H", "name": "relative_humidity_2m", "offset": 0},
@@ -370,17 +422,61 @@ def _interpolate_weather_to_grid(
             and np.allclose(longitude.values, expected_longitude, atol=1e-6)
         )
         if not coordinates_match:
-            raise PipelineError(
-                ErrorCategory.CRS_TRANSFORM_FAILED,
-                "Stored RISICO weather grid does not match the target fuel grid",
+            latitude_dimensions = latitude.dims
+            longitude_dimensions = longitude.dims
+            if (
+                len(latitude_dimensions) != 2
+                or latitude_dimensions != longitude_dimensions
+            ):
+                raise PipelineError(
+                    ErrorCategory.CRS_TRANSFORM_FAILED,
+                    "Stored RISICO weather coordinates are not a regular grid",
+                )
+            y_dimension, x_dimension = latitude_dimensions
+            latitude_values = np.asarray(latitude.values, dtype="float64")
+            longitude_values = np.asarray(longitude.values, dtype="float64")
+            latitude_axis = latitude_values[:, 0]
+            longitude_axis = longitude_values[0, :]
+            rectilinear = (
+                np.allclose(
+                    latitude_values,
+                    latitude_axis[:, None],
+                    atol=1e-6,
+                    equal_nan=False,
+                )
+                and np.allclose(
+                    longitude_values,
+                    longitude_axis[None, :],
+                    atol=1e-6,
+                    equal_nan=False,
+                )
             )
-        aligned = dataset.copy()
-        aligned.attrs["risico_spatial_interpolation"] = "already_aligned"
-        aligned.attrs["risico_target_grid"] = str(grid_path)
-        aligned.attrs["risico_target_grid_shape"] = (
-            f"{len(target_latitudes)}x{len(target_longitudes)}"
-        )
-        return aligned
+            if not rectilinear:
+                raise PipelineError(
+                    ErrorCategory.CRS_TRANSFORM_FAILED,
+                    "Curvilinear RISICO weather grids require an explicit regridding method",
+                )
+            dataset = dataset.drop_vars(["latitude", "longitude"])
+            dataset = dataset.rename(
+                {
+                    y_dimension: "latitude",
+                    x_dimension: "longitude",
+                }
+            )
+            dataset = dataset.assign_coords(
+                latitude=("latitude", latitude_axis),
+                longitude=("longitude", longitude_axis),
+            )
+            latitude = dataset["latitude"]
+            longitude = dataset["longitude"]
+        else:
+            aligned = dataset.copy()
+            aligned.attrs["risico_spatial_interpolation"] = "already_aligned"
+            aligned.attrs["risico_target_grid"] = str(grid_path)
+            aligned.attrs["risico_target_grid_shape"] = (
+                f"{len(target_latitudes)}x{len(target_longitudes)}"
+            )
+            return aligned
     if latitude.ndim != 1 or longitude.ndim != 1:
         raise PipelineError(
             ErrorCategory.CRS_TRANSFORM_FAILED,
@@ -471,11 +567,104 @@ def _interpolate_weather_to_grid(
     return interpolated
 
 
+def _subset_weather_for_engine(
+    dataset: xr.Dataset,
+    grid_path: Path,
+) -> xr.Dataset:
+    """Crop regular weather data; RISICO performs the cell lookup itself."""
+    target_latitudes, target_longitudes = _target_grid_coordinates(grid_path)
+    latitude = dataset["latitude"]
+    longitude = dataset["longitude"]
+    if latitude.ndim == 2 and longitude.ndim == 2:
+        if latitude.dims != longitude.dims or len(latitude.dims) != 2:
+            raise PipelineError(
+                ErrorCategory.CRS_TRANSFORM_FAILED,
+                "Stored RISICO weather coordinates are not a regular grid",
+            )
+        y_dimension, x_dimension = latitude.dims
+        latitude_values = np.asarray(latitude.values, dtype="float64")
+        longitude_values = np.asarray(longitude.values, dtype="float64")
+        latitude_axis = latitude_values[:, 0]
+        longitude_axis = longitude_values[0, :]
+        if not (
+            np.allclose(latitude_values, latitude_axis[:, None], atol=1e-6)
+            and np.allclose(longitude_values, longitude_axis[None, :], atol=1e-6)
+        ):
+            raise PipelineError(
+                ErrorCategory.CRS_TRANSFORM_FAILED,
+                "Curvilinear RISICO weather grids require an explicit regridding method",
+            )
+        dataset = dataset.drop_vars(["latitude", "longitude"])
+        dataset = dataset.rename(
+            {
+                y_dimension: "latitude",
+                x_dimension: "longitude",
+            }
+        )
+        dataset = dataset.assign_coords(
+            latitude=("latitude", latitude_axis),
+            longitude=("longitude", longitude_axis),
+        )
+        latitude = dataset["latitude"]
+        longitude = dataset["longitude"]
+    if latitude.ndim != 1 or longitude.ndim != 1:
+        raise PipelineError(
+            ErrorCategory.CRS_TRANSFORM_FAILED,
+            "RISICO native-grid sampling requires one-dimensional latitude/longitude coordinates",
+        )
+
+    source = dataset.sortby("latitude").sortby("longitude")
+    latitude_values = np.asarray(source["latitude"].values, dtype="float64")
+    longitude_values = np.asarray(source["longitude"].values, dtype="float64")
+    latitude_margin = (
+        abs(float(np.median(np.diff(latitude_values))))
+        if len(latitude_values) > 1
+        else 0.0
+    )
+    longitude_margin = (
+        abs(float(np.median(np.diff(longitude_values))))
+        if len(longitude_values) > 1
+        else 0.0
+    )
+    source = source.sel(
+        latitude=slice(
+            float(target_latitudes.min()) - latitude_margin,
+            float(target_latitudes.max()) + latitude_margin,
+        ),
+        longitude=slice(
+            float(target_longitudes.min()) - longitude_margin,
+            float(target_longitudes.max()) + longitude_margin,
+        ),
+    )
+    if source.sizes.get("latitude", 0) < 1 or source.sizes.get("longitude", 0) < 1:
+        raise PipelineError(
+            ErrorCategory.MISSING_FORECAST_STEPS,
+            "The weather source does not cover the RISICO fuel-grid extent",
+        )
+
+    subset = source.copy()
+    subset.attrs.update(dataset.attrs)
+    subset.attrs.update(
+        {
+            "risico_spatial_sampling": "engine_nearest_neighbor",
+            "risico_target_grid": str(grid_path),
+            "risico_target_grid_shape": (
+                f"{len(target_latitudes)}x{len(target_longitudes)}"
+            ),
+            "risico_weather_grid_shape": (
+                f"{source.sizes['latitude']}x{source.sizes['longitude']}"
+            ),
+        }
+    )
+    return subset
+
+
 def prepare_official_weather(
     source_path: Path,
     destination: Path,
     *,
     target_grid_path: Path | None = None,
+    spatial_mode: Literal["bilinear", "engine_nearest"] = "bilinear",
 ) -> datetime:
     with xr.open_dataset(source_path) as source:
         dataset = source
@@ -491,31 +680,49 @@ def prepare_official_weather(
         if rename:
             dataset = dataset.rename(rename)
         if target_grid_path is not None:
-            dataset = _interpolate_weather_to_grid(dataset, target_grid_path)
-        dataset = dataset.load()
-    required = {
-        "time",
-        "latitude",
-        "longitude",
-        "temperature_2m",
-        "relative_humidity_2m",
-        "u_wind_10m",
-        "v_wind_10m",
-    }
-    missing = sorted(required - set(dataset.variables))
-    if missing:
-        raise PipelineError(
-            ErrorCategory.MISSING_FORECAST_STEPS,
-            "Official RISICO NetCDF is missing: " + ", ".join(missing),
+            if spatial_mode == "engine_nearest":
+                dataset = _subset_weather_for_engine(dataset, target_grid_path)
+            else:
+                dataset = _interpolate_weather_to_grid(dataset, target_grid_path)
+        required = {
+            "time",
+            "latitude",
+            "longitude",
+            "temperature_2m",
+            "relative_humidity_2m",
+            "u_wind_10m",
+            "v_wind_10m",
+        }
+        missing = sorted(required - set(dataset.variables))
+        if missing:
+            raise PipelineError(
+                ErrorCategory.MISSING_FORECAST_STEPS,
+                "Official RISICO NetCDF is missing: " + ", ".join(missing),
+            )
+        if "total_precipitation" not in dataset:
+            dataset["total_precipitation"] = xr.zeros_like(dataset["temperature_2m"])
+            dataset["total_precipitation"].attrs["units"] = "mm"
+        if "snowfall" in dataset and "snow_depth_cm" not in dataset:
+            snowfall = dataset["snowfall"]
+            units = str(snowfall.attrs.get("units", "")).lower()
+            dataset["snow_depth_cm"] = snowfall * (
+                100.0 if units in {"m", "metre"} else 0.1
+            )
+            dataset["snow_depth_cm"].attrs["units"] = "cm"
+        engine_variables = (
+            "temperature_2m",
+            "relative_humidity_2m",
+            "u_wind_10m",
+            "v_wind_10m",
+            "total_precipitation",
+            "snow_depth_cm",
+            "ndvi",
+            "ndwi",
+            "msi",
         )
-    if "total_precipitation" not in dataset:
-        dataset["total_precipitation"] = xr.zeros_like(dataset["temperature_2m"])
-        dataset["total_precipitation"].attrs["units"] = "mm"
-    if "snowfall" in dataset and "snow_depth_cm" not in dataset:
-        snowfall = dataset["snowfall"]
-        units = str(snowfall.attrs.get("units", "")).lower()
-        dataset["snow_depth_cm"] = snowfall * (100.0 if units in {"m", "metre"} else 0.1)
-        dataset["snow_depth_cm"].attrs["units"] = "cm"
+        dataset = dataset[
+            [name for name in engine_variables if name in dataset.data_vars]
+        ].load()
 
     if dataset["latitude"].ndim == 1 and dataset["longitude"].ndim == 1:
         latitude_values = np.asarray(dataset["latitude"].values, dtype="float32")

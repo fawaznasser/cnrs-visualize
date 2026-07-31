@@ -63,6 +63,62 @@ def radiation_to_watts_per_square_meter(values, unit: str, interval_seconds: int
     raise PipelineError(ErrorCategory.UNIT_CONVERSION_FAILED, f"Unsupported radiation unit: {unit}")
 
 
+def _time_interval_seconds(array: xr.DataArray, time_dimension: str = "time") -> xr.DataArray:
+    if time_dimension not in array.dims:
+        default = float(array.attrs.get("interval_seconds", 3600))
+        return xr.DataArray(default)
+    times = np.asarray(array[time_dimension].values)
+    if len(times) < 2:
+        default = float(array.attrs.get("interval_seconds", 3600))
+        return xr.DataArray(
+            [default],
+            coords={time_dimension: array[time_dimension]},
+            dims=(time_dimension,),
+        )
+    differences = np.diff(times) / np.timedelta64(1, "s")
+    if np.any(differences <= 0):
+        raise PipelineError(
+            ErrorCategory.MISSING_FORECAST_STEPS,
+            "Accumulated weather fields require strictly increasing forecast times",
+        )
+    intervals = np.concatenate(([differences[0]], differences)).astype("float64")
+    return xr.DataArray(
+        intervals,
+        coords={time_dimension: array[time_dimension]},
+        dims=(time_dimension,),
+    )
+
+
+def deaccumulate_forecast_field(
+    array: xr.DataArray,
+    *,
+    time_dimension: str = "time",
+) -> xr.DataArray:
+    """Convert a forecast accumulation into per-step amounts.
+
+    A negative difference indicates that the provider reset the accumulation;
+    in that case the current value is already the amount since the reset.
+    """
+    if time_dimension not in array.dims or array.sizes[time_dimension] < 2:
+        return array.copy()
+    first = array.isel({time_dimension: slice(0, 1)})
+    differences = array.diff(time_dimension)
+    current = array.isel({time_dimension: slice(1, None)})
+    differences = differences.assign_coords(
+        {time_dimension: current[time_dimension]}
+    )
+    increments = xr.where(differences >= 0, differences, current)
+    result = xr.concat([first, increments], dim=time_dimension)
+    result = result.assign_coords({time_dimension: array[time_dimension]})
+    result.attrs = dict(array.attrs)
+    result.attrs["accumulation_processing"] = "deaccumulated_to_interval"
+    return result
+
+
+def _is_accumulated(array: xr.DataArray) -> bool:
+    return str(array.attrs.get("GRIB_stepType", "")).strip().lower() == "accum"
+
+
 def accumulated_precipitation(
     precipitation: xr.DataArray,
     window_hours: int,
@@ -181,19 +237,59 @@ def normalize_weather_dataset(
     precipitation = _find_variable(dataset, "total_precipitation")
     if precipitation is not None:
         unit = str(precipitation.attrs.get("units", "mm"))
-        output["total_precipitation"] = precipitation_to_mm(precipitation, unit)
+        interval_precipitation = (
+            deaccumulate_forecast_field(precipitation)
+            if _is_accumulated(precipitation)
+            else precipitation
+        )
+        output["total_precipitation"] = precipitation_to_mm(
+            interval_precipitation,
+            unit,
+        )
         output["total_precipitation"].attrs["original_variable_name"] = precipitation.name or "total_precipitation"
         output["total_precipitation"].attrs["original_units"] = unit
         output["total_precipitation"].attrs["units"] = "mm"
+        output["total_precipitation"].attrs["accumulation_processing"] = (
+            interval_precipitation.attrs.get("accumulation_processing", "source_interval")
+        )
 
     radiation = _find_variable(dataset, "surface_solar_radiation")
     if radiation is not None:
         unit = str(radiation.attrs.get("units", "W m-2"))
-        interval_seconds = int(radiation.attrs.get("interval_seconds", 3600))
-        output["surface_solar_radiation"] = radiation_to_watts_per_square_meter(radiation, unit, interval_seconds)
+        interval_radiation = (
+            deaccumulate_forecast_field(radiation)
+            if _is_accumulated(radiation)
+            else radiation
+        )
+        normalized_unit = unit.strip().lower().replace(" ", "").replace("**", "")
+        if normalized_unit in {"j/m2", "jm-2"} and _is_accumulated(radiation):
+            converted_radiation = interval_radiation / _time_interval_seconds(radiation)
+        else:
+            interval_seconds = int(radiation.attrs.get("interval_seconds", 3600))
+            converted_radiation = radiation_to_watts_per_square_meter(
+                interval_radiation,
+                unit,
+                interval_seconds,
+            )
+        output["surface_solar_radiation"] = converted_radiation
         output["surface_solar_radiation"].attrs["original_variable_name"] = radiation.name or "surface_solar_radiation"
         output["surface_solar_radiation"].attrs["original_units"] = unit
         output["surface_solar_radiation"].attrs["units"] = "W m-2"
+        output["surface_solar_radiation"].attrs["accumulation_processing"] = (
+            interval_radiation.attrs.get("accumulation_processing", "source_interval")
+        )
+
+    snowfall = output.get("snowfall")
+    if snowfall is not None and _is_accumulated(snowfall):
+        output["snowfall"] = deaccumulate_forecast_field(snowfall)
+        output["snowfall"].attrs["original_variable_name"] = snowfall.attrs.get(
+            "original_variable_name",
+            snowfall.name or "snowfall",
+        )
+        output["snowfall"].attrs["original_units"] = snowfall.attrs.get(
+            "original_units",
+            snowfall.attrs.get("units", "unknown"),
+        )
 
     return output
 

@@ -88,12 +88,23 @@ pub fn find_warm_state(
     // for the last n days before date, try to read the warm state
     // compose the filename as base_warm_file_YYYYmmDDHHMM
     let mut current_date = run_date;
+    let warm_hour = u32::try_from(hour)
+        .ok()
+        .filter(|value| *value < 24)
+        .unwrap_or(WARM_STATE_HOUR as u32);
+    let run_midnight = run_date
+        .date_naive()
+        .and_hms_opt(warm_hour, 0, 0)
+        .expect("Warm-state hour must be valid")
+        .and_utc();
     let mut file: Option<File> = None;
     let end_search: i64 = lag_days + 4;  // search for warm state files up to 4 days before the lag_days
     for days_before in lag_days..end_search {
-        current_date = run_date - Duration::try_days(days_before).expect("Should be valid");
-        // add the time to the warm state time
-        current_date += Duration::try_hours(hour).expect("Should be valid");
+        // Build the candidate from UTC midnight. Adding the configured hour to
+        // run_date preserved a 12Z cycle's hour and searched for nonexistent
+        // 12Z state files even when warm_state_hour was 00Z.
+        current_date =
+            run_midnight - Duration::try_days(days_before).expect("Should be valid");
         let filename = format!("{}{}", base_warm_file, current_date.format("%Y%m%d%H%M"));
         let file_handle = File::open(filename);
         if file_handle.is_err() {

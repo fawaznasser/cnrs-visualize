@@ -10,7 +10,9 @@ from rasterio.transform import from_origin
 from rasterio.warp import Resampling, reproject
 
 from app import db
+from app.risico.cima_wcs import CIMA_IPPF_DATASET_ID
 from app.risico.portrayal import RISICO_FLI_CLASS_BREAKS
+from app.risico.publication import LOCAL_IPPF_DATASET_NAME
 
 
 def _utc(value: str) -> datetime:
@@ -202,6 +204,236 @@ def _write_difference(
         compress="deflate",
     ) as target:
         target.write(difference, 1)
+
+
+def _serializable_metadata(metadata: dict) -> dict:
+    result = dict(metadata)
+    if "transform" in result:
+        result["transform"] = list(result["transform"])
+    return result
+
+
+def _catalog_asset(
+    *,
+    dataset_id: str | None = None,
+    dataset_name: str | None = None,
+    run_time: datetime,
+    valid_time: datetime,
+) -> dict | None:
+    return db.fetch_one(
+        """
+        SELECT d.id AS dataset_id, d.name AS dataset_name, d.provider,
+               a.uri, a.checksum, a.model_run_time, a.time AS valid_time,
+               a.lead_time_hours
+        FROM datasets d
+        JOIN dataset_assets a ON a.dataset_id = d.id
+        WHERE (%(dataset_id)s::uuid IS NULL OR d.id = %(dataset_id)s::uuid)
+          AND (%(dataset_name)s::text IS NULL OR d.name = %(dataset_name)s::text)
+          AND a.variable_key = 'IPPF'
+          AND a.model_run_time = %(run_time)s
+          AND a.time = %(valid_time)s
+        ORDER BY a.created_at DESC
+        LIMIT 1
+        """,
+        {
+            "dataset_id": dataset_id,
+            "dataset_name": dataset_name,
+            "run_time": run_time,
+            "valid_time": valid_time,
+        },
+    )
+
+
+def _available_catalog_frames(*, dataset_id: str | None, dataset_name: str | None) -> list[dict]:
+    return db.fetch_all(
+        """
+        SELECT DISTINCT a.model_run_time, a.time AS valid_time
+        FROM datasets d
+        JOIN dataset_assets a ON a.dataset_id = d.id
+        WHERE (%(dataset_id)s::uuid IS NULL OR d.id = %(dataset_id)s::uuid)
+          AND (%(dataset_name)s::text IS NULL OR d.name = %(dataset_name)s::text)
+          AND a.variable_key = 'IPPF'
+          AND a.model_run_time IS NOT NULL
+        ORDER BY a.model_run_time DESC, a.time DESC
+        LIMIT 20
+        """,
+        {"dataset_id": dataset_id, "dataset_name": dataset_name},
+    )
+
+
+def _ratio_summary(reference: np.ndarray, candidate: np.ndarray) -> dict | None:
+    common = np.isfinite(reference) & np.isfinite(candidate) & (candidate != 0)
+    if not np.any(common):
+        return None
+    ratio = reference[common] / candidate[common]
+    percentiles = np.percentile(ratio, [1, 5, 25, 50, 75, 95, 99])
+    return {
+        "minimum": float(np.min(ratio)),
+        "p01": float(percentiles[0]),
+        "p05": float(percentiles[1]),
+        "p25": float(percentiles[2]),
+        "median": float(percentiles[3]),
+        "p75": float(percentiles[4]),
+        "p95": float(percentiles[5]),
+        "p99": float(percentiles[6]),
+        "maximum": float(np.max(ratio)),
+    }
+
+
+def audit_risico_libano_parity(
+    *,
+    run_time: str,
+    valid_time: str,
+    cima_run_time: str | None = None,
+    local_run_time: str | None = None,
+    difference_output: Path | None = None,
+) -> dict:
+    """Compare a local IPPF frame with authoritative CIMA numerical coverage."""
+    run = _utc(run_time)
+    cima_run = _utc(cima_run_time) if cima_run_time else run
+    local_run = _utc(local_run_time) if local_run_time else run
+    valid = _utc(valid_time)
+    reference_asset = _catalog_asset(
+        dataset_id=CIMA_IPPF_DATASET_ID,
+        run_time=cima_run,
+        valid_time=valid,
+    )
+    local_asset = _catalog_asset(
+        dataset_name=LOCAL_IPPF_DATASET_NAME,
+        run_time=local_run,
+        valid_time=valid,
+    )
+    missing = []
+    if reference_asset is None:
+        missing.append("authoritative_cima_frame")
+    if local_asset is None:
+        missing.append("local_reconstruction_frame")
+    if missing:
+        return {
+            "status": "red",
+            "reason": "exact_frame_is_unavailable",
+            "missing": missing,
+            "requested_cima_model_run": cima_run.isoformat(),
+            "requested_local_model_run": local_run.isoformat(),
+            "requested_valid_time": valid.isoformat(),
+            "available_cima_frames": _available_catalog_frames(
+                dataset_id=CIMA_IPPF_DATASET_ID,
+                dataset_name=None,
+            ),
+            "available_local_frames": _available_catalog_frames(
+                dataset_id=None,
+                dataset_name=LOCAL_IPPF_DATASET_NAME,
+            ),
+        }
+
+    reference_path = Path(reference_asset["uri"].removeprefix("file://"))
+    local_path = Path(local_asset["uri"].removeprefix("file://"))
+    reference, reference_grid = _raster_frame(reference_path)
+    candidate, local_grid = _raster_frame(local_path, target=reference_grid)
+    breaks = list(RISICO_FLI_CLASS_BREAKS)
+    metrics = _comparison(reference, candidate, breaks)
+    ppf_row = db.fetch_one(
+        """
+        SELECT metadata->'ppf'->>'profile' AS ppf_profile
+        FROM wildfire_product_runs
+        WHERE model_run_time = %(run_time)s
+          AND metadata ? 'ppf'
+        ORDER BY completed_at DESC NULLS LAST, created_at DESC
+        LIMIT 1
+        """,
+        {"run_time": local_run},
+    )
+    ppf_profile = ppf_row["ppf_profile"] if ppf_row else None
+    grid_mismatch = (
+        reference_grid["width"] != local_grid["width"]
+        or reference_grid["height"] != local_grid["height"]
+        or reference_grid["crs"] != local_grid["crs"]
+        or not np.allclose(reference_grid["resolution"], local_grid["resolution"])
+    )
+    root_causes = []
+    same_model_run = cima_run == local_run
+    if not same_model_run:
+        root_causes.append(
+            {
+                "code": "forecast_cycle_mismatch",
+                "detail": (
+                    "The products have the same valid time but use different model runs; "
+                    "this is a screening comparison, not a strict same-cycle parity test."
+                ),
+            }
+        )
+    if ppf_profile == "neutral_unity_reconstruction":
+        root_causes.append(
+            {
+                "code": "neutral_ppf",
+                "detail": "Local IPPF uses PPF=1; CIMA uses a calibrated seasonal spatial PPF field.",
+            }
+        )
+    if grid_mismatch:
+        root_causes.append(
+            {
+                "code": "grid_mismatch",
+                "detail": "CIMA and local outputs use different source grids, extents, and/or resolutions.",
+            }
+        )
+    if (metrics["coverage_jaccard"] or 0) < 0.995:
+        root_causes.append(
+            {
+                "code": "coverage_mismatch",
+                "detail": "The local combustible/NoData mask does not reproduce CIMA valid-cell coverage.",
+            }
+        )
+    if (metrics["correlation"] or 0) < 0.99 or (metrics["class_agreement"] or 0) < 0.99:
+        root_causes.append(
+            {
+                "code": "scientific_input_mismatch",
+                "detail": (
+                    "Weather forcing, fuel parameters, initial state, or calibration differ "
+                    "from the CIMA operational chain."
+                ),
+            }
+        )
+
+    exact = (
+        same_model_run
+        and metrics["coverage_jaccard"] == 1.0
+        and metrics["exact_value_agreement"] == 1.0
+        and metrics["class_agreement"] == 1.0
+    )
+    report = {
+        "status": "green" if exact else "red",
+        "scientific_equivalence": "exact" if exact else "not_cima_equivalent",
+        "requested_cima_model_run": cima_run.isoformat(),
+        "requested_local_model_run": local_run.isoformat(),
+        "requested_valid_time": valid.isoformat(),
+        "model_run_match": same_model_run,
+        "authoritative_cima": {
+            **reference_asset,
+            "path": str(reference_path),
+            **_serializable_metadata(reference_grid),
+            **_finite_stats(reference),
+            "class_counts": _class_counts(reference, breaks),
+        },
+        "local_reconstruction": {
+            **local_asset,
+            "path": str(local_path),
+            "ppf_profile": ppf_profile,
+            **_serializable_metadata(local_grid),
+            **_finite_stats(candidate),
+            "class_counts": _class_counts(candidate, breaks),
+        },
+        "comparison": metrics,
+        "cima_to_local_ratio": _ratio_summary(reference, candidate),
+        "root_causes": root_causes,
+        "warning": None if exact else (
+            "Do not present the local reconstruction as RISICO LIBANO. "
+            "Use the authoritative CIMA coverage for that product name."
+        ),
+    }
+    if difference_output is not None:
+        _write_difference(difference_output, reference, candidate, reference_grid)
+        report["difference_raster"] = str(difference_output)
+    return report
 
 
 def audit_fireline_parity(

@@ -28,6 +28,17 @@ def _csv(name: str, default: str) -> tuple[str, ...]:
     return tuple(item.strip() for item in os.getenv(name, default).split(",") if item.strip())
 
 
+def _choice(name: str, default: str, allowed: set[str]) -> str:
+    value = os.getenv(name, default).strip().lower()
+    if value not in allowed:
+        options = ", ".join(sorted(allowed))
+        raise PipelineError(
+            ErrorCategory.CONFIGURATION_ERROR,
+            f"{name} must be one of: {options}",
+        )
+    return value
+
+
 def _bbox() -> tuple[float, float, float, float]:
     values = _csv("LEBANON_BBOX", "34.5,32.8,37.0,35.2")
     if len(values) != 4:
@@ -81,13 +92,17 @@ class RisicoSettings:
     risico_historical_fires_path: Path | None
     risico_climate_normals_path: Path | None
     risico_vegetation_path: Path | None
+    risico_ppf_path: Path | None
     risico_fuel_mapping_path: Path
     risico_water_mask_path: Path | None
     risico_urban_mask_path: Path | None
     risico_bare_mask_path: Path | None
     cnrs_fire_calibration_path: Path
     cnrs_adm1_geojson_url: str
+    cnrs_adm2_geojson_url: str
+    cnrs_adm3_geojson_url: str
     risico_profile: str
+    risico_warm_state_mode: str
     risico_output_variables: tuple[str, ...]
 
 
@@ -184,6 +199,9 @@ def get_risico_settings() -> RisicoSettings:
             if (value := os.getenv("RISICO_VEGETATION_PATH"))
             else Path("/app/config/risico/vegetation_risico_2025_research.txt")
         ),
+        risico_ppf_path=(
+            Path(value) if (value := os.getenv("RISICO_PPF_PATH")) else None
+        ),
         risico_fuel_mapping_path=Path(
             os.getenv(
                 "RISICO_FUEL_MAPPING_PATH",
@@ -207,11 +225,33 @@ def get_risico_settings() -> RisicoSettings:
         ),
         cnrs_adm1_geojson_url=os.getenv(
             "CNRS_ADM1_GEOJSON_URL",
-            "https://github.com/wmgeolab/geoBoundaries/raw/9469f09/releaseData/gbOpen/LBN/ADM1/geoBoundaries-LBN-ADM1_simplified.geojson",
+            "https://services7.arcgis.com/OixUjmnC9qQkjog0/ArcGIS/rest/services/"
+            "Lebanon_Atlas_%E2%80%93_National_and_Subnational_Administrative_"
+            "Boundaries/FeatureServer/1/query?where=1%3D1&outFields=*&"
+            "returnGeometry=true&outSR=4326&f=geojson",
+        ),
+        cnrs_adm2_geojson_url=os.getenv(
+            "CNRS_ADM2_GEOJSON_URL",
+            "https://services7.arcgis.com/OixUjmnC9qQkjog0/ArcGIS/rest/services/"
+            "Lebanon_Atlas_%E2%80%93_National_and_Subnational_Administrative_"
+            "Boundaries/FeatureServer/2/query?where=1%3D1&outFields=*&"
+            "returnGeometry=true&outSR=4326&f=geojson",
+        ),
+        cnrs_adm3_geojson_url=os.getenv(
+            "CNRS_ADM3_GEOJSON_URL",
+            "https://services7.arcgis.com/OixUjmnC9qQkjog0/ArcGIS/rest/services/"
+            "Lebanon_Atlas_%E2%80%93_National_and_Subnational_Administrative_"
+            "Boundaries/FeatureServer/3/query?where=1%3D1&outFields=*&"
+            "returnGeometry=true&outSR=4326&f=geojson",
         ),
         risico_profile=os.getenv("RISICO_PROFILE", "research_unvalidated"),
+        risico_warm_state_mode=_choice(
+            "RISICO_WARM_STATE_MODE",
+            "cold_start",
+            {"cold_start", "forecast_chain_experimental"},
+        ),
         risico_output_variables=_csv(
             "RISICO_OUTPUT_VARIABLES",
-            "dffm,V,I,W,meteoIndex2",
+            "dffm,V,I,W,meteoIndex2,VPPF,IPPF",
         ),
     )

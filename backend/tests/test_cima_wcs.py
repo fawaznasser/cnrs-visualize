@@ -1,8 +1,12 @@
 from datetime import datetime, timezone
 
-import numpy as np
-
-from app.risico.cima_wcs import _upper_tail_persistence, parse_ippf_coverages
+from app.risico.cima_wcs import (
+    CIMA_IPPF_DATASET_ID,
+    CIMA_IPPF_DATASET_NAME,
+    CIMA_RISICOLEBANON_DATASET_NAME,
+    parse_ippf_coverages,
+    parse_risicolebanon_coverages,
+)
 
 
 def test_parse_ippf_coverages_deduplicates_and_decodes_times():
@@ -21,20 +25,25 @@ def test_parse_ippf_coverages_deduplicates_and_decodes_times():
     assert coverages[0].lead_time_hours == 9
 
 
-def test_upper_tail_persistence_uses_the_worst_quartile_per_cell():
-    stack = np.array(
-        [
-            [[1.0, 10.0], [np.nan, 4.0]],
-            [[2.0, 20.0], [2.0, 3.0]],
-            [[3.0, 30.0], [4.0, 2.0]],
-            [[8.0, 80.0], [8.0, 1.0]],
-        ],
-        dtype="float32",
+def test_cima_operational_product_preserves_catalog_id():
+    assert CIMA_IPPF_DATASET_ID == "4fcdeee4-887a-5f28-b5d5-c7eadc34e877"
+    assert CIMA_IPPF_DATASET_NAME == "RISICO LIBANO"
+
+
+def test_parse_risicolebanon_coverages_preserves_provider_time_semantics():
+    coverage_id = (
+        b"dds__RISICOLEBANON_RISICOLEBANON_I_-_"
+        b"1785369600000_1785294000000"
     )
+    capabilities = b"<CoverageId>" + coverage_id + b"</CoverageId>"
 
-    aggregate = _upper_tail_persistence(stack)
+    coverages = parse_risicolebanon_coverages(capabilities)
 
-    np.testing.assert_allclose(
-        aggregate,
-        np.array([[8.0, 80.0], [8.0, 4.0]], dtype="float32"),
+    assert len(coverages) == 1
+    assert coverages[0].coverage_id == coverage_id.decode()
+    assert coverages[0].run_time == datetime(2026, 7, 30, tzinfo=timezone.utc)
+    assert coverages[0].valid_time == datetime(2026, 7, 29, 3, tzinfo=timezone.utc)
+    assert coverages[0].lead_time_hours == -21
+    assert CIMA_RISICOLEBANON_DATASET_NAME == (
+        "RISICOLEBANON CIMA Reference Fireline Intensity"
     )

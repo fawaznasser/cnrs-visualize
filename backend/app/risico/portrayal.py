@@ -40,6 +40,71 @@ RISICO_CLASS_COLORS = [
     [128, 0, 128, 255],
 ]
 
+RISICO_ROS_RESCALE = [0, 500]
+RISICO_ROS_CLASS_BREAKS = [0, 42, 89, 166, 293, 395, 500]
+RISICO_ROS_CLASS_LABELS = [
+    "0 m/h",
+    "42 m/h",
+    "89 m/h",
+    "166 m/h",
+    "293 m/h",
+    "395 m/h",
+    ">= 500 m/h",
+]
+RISICO_ROS_CLASS_COLORS = [
+    [0, 255, 255, 255],
+    [0, 238, 238, 255],
+    [0, 255, 0, 255],
+    [255, 255, 0, 255],
+    [255, 153, 0, 255],
+    [255, 0, 0, 255],
+    [255, 0, 255, 255],
+]
+
+CIMA_AGGR_RESCALE = [-1000, 1000]
+CIMA_AGGR_CLASS_BREAKS = [-1000, 0, 20, 50, 100, 150, 250, 300]
+CIMA_AGGR_CLASS_LABELS = [
+    "NULL",
+    "VERY LOW",
+    "LOW",
+    "MEDIUM-LOW",
+    "MEDIUM",
+    "MEDIUM-HIGH",
+    "HIGH",
+    "EXTREME",
+]
+CIMA_AGGR_CLASS_COLORS = [
+    [0, 0, 0, 255],
+    [0, 0, 255, 255],
+    [0, 255, 0, 255],
+    [173, 255, 47, 255],
+    [255, 255, 0, 255],
+    [255, 128, 0, 255],
+    [255, 0, 0, 255],
+    [255, 64, 255, 255],
+]
+
+
+def _scaled_interval_colormap(
+    *,
+    rescale: list[float],
+    class_breaks: list[float],
+    colors: list[list[int]],
+) -> list[list]:
+    minimum, maximum = rescale
+    span = maximum - minimum
+    intervals = []
+    for index, start in enumerate(class_breaks):
+        end = class_breaks[index + 1] if index + 1 < len(class_breaks) else maximum
+        scaled_start = (start - minimum) / span * 255.0
+        scaled_end = (
+            256.0
+            if index + 1 == len(class_breaks)
+            else (end - minimum) / span * 255.0
+        )
+        intervals.append([[scaled_start, scaled_end], colors[index]])
+    return intervals
+
 
 def classified_risico_style(
     *,
@@ -111,6 +176,22 @@ def rate_of_spread_style(maximum: float = 100) -> dict:
     )
 
 
+def dewetra_rate_of_spread_style() -> dict:
+    """Discrete portrayal used by DEWETRA's RISICOLEBANON V product."""
+    return {
+        "rescale": list(RISICO_ROS_RESCALE),
+        "colormap": _scaled_interval_colormap(
+            rescale=RISICO_ROS_RESCALE,
+            class_breaks=RISICO_ROS_CLASS_BREAKS,
+            colors=RISICO_ROS_CLASS_COLORS,
+        ),
+        "class_breaks": list(RISICO_ROS_CLASS_BREAKS),
+        "class_labels": list(RISICO_ROS_CLASS_LABELS),
+        "legend_mode": "risico-classified",
+        "legend_subtitle": "RISICOLEBANON Rate of Spread classes",
+    }
+
+
 def wind_topography_style() -> dict:
     return classified_risico_style(
         rescale=[0, 7],
@@ -150,5 +231,21 @@ def fireline_intensity_style() -> dict:
         "class_breaks": list(RISICO_FLI_CLASS_BREAKS),
         "class_labels": list(RISICO_FLI_CLASS_LABELS),
         "legend_mode": "risico-classified",
+        "resampling": "nearest",
+    }
+
+
+def aggregated_rate_of_spread_style() -> dict:
+    """Exact ACR4RISICO_V_AGGR class boundaries and colors from CIMA."""
+    return {
+        "rescale": list(CIMA_AGGR_RESCALE),
+        "colormap": _scaled_interval_colormap(
+            rescale=CIMA_AGGR_RESCALE,
+            class_breaks=CIMA_AGGR_CLASS_BREAKS,
+            colors=CIMA_AGGR_CLASS_COLORS,
+        ),
+        "class_breaks": list(CIMA_AGGR_CLASS_BREAKS),
+        "class_labels": list(CIMA_AGGR_CLASS_LABELS),
+        "legend_mode": "risico-aggr-categorical",
         "resampling": "nearest",
     }

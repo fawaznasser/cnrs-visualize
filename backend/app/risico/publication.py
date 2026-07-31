@@ -16,6 +16,7 @@ from rasterio.warp import Resampling, reproject
 from app import db
 from app.raster_utils import to_cog
 from app.risico.portrayal import (
+    dewetra_rate_of_spread_style,
     fireline_intensity_style,
     fuel_moisture_style,
     meteorological_fire_danger_style,
@@ -23,6 +24,10 @@ from app.risico.portrayal import (
     wind_topography_style,
 )
 from app.risico.storage import sha256_file
+
+
+LOCAL_IPPF_DATASET_NAME = "RISICOLEBANON Local PPF Reconstruction"
+LOCAL_IPPF_DATASET_ID_SEED = "RISICO Lebanon Operational Fireline Intensity - PPF"
 
 
 @dataclass(frozen=True)
@@ -42,14 +47,30 @@ OUTPUT_DEFINITIONS = {
         **fuel_moisture_style(),
     },
     "V": {
-        "dataset_name": "RISICO Local Potential Rate of Spread",
-        "display_name": "Potential Rate of Spread",
+        "dataset_name": "RISICOLEBANON",
+        # Preserve the existing local V dataset and its historical assets.
+        "dataset_id_seed": "RISICO Local Potential Rate of Spread",
+        "display_name": "Rate of Spread",
         "default_units": "m/h",
-        **rate_of_spread_style(),
+        **dewetra_rate_of_spread_style(),
     },
     "I": {
         "dataset_name": "RISICO Local Potential Fireline Intensity",
         "display_name": "Potential Fireline Intensity",
+        "default_units": "kW/m",
+        **fireline_intensity_style(),
+    },
+    "VPPF": {
+        "dataset_name": "RISICO Local PPF-Adjusted Rate of Spread",
+        "display_name": "Mean Rate of Spread - PPF",
+        "default_units": "m/h",
+        **rate_of_spread_style(),
+    },
+    "IPPF": {
+        "dataset_name": LOCAL_IPPF_DATASET_NAME,
+        # Preserve the existing UUID while correcting the misleading catalog name.
+        "dataset_id_seed": LOCAL_IPPF_DATASET_ID_SEED,
+        "display_name": "Fireline Intensity - PPF",
         "default_units": "kW/m",
         **fireline_intensity_style(),
     },
@@ -128,8 +149,10 @@ def _write_slice(
     longitudes: np.ndarray,
     destination: Path,
     boundary_features: list[dict] | None = None,
-    land_cover_path: Path | None = None,
+    fuel_map_path: Path | None = None,
+    water_mask_path: Path | None = None,
     portrayal_enhancements: bool = False,
+    maximum_combustible_gap_fraction: float = 0.01,
 ) -> None:
     values = np.asarray(data, dtype="float32").squeeze()
     if values.ndim != 2:
@@ -144,31 +167,31 @@ def _write_slice(
         values = values[::-1, :]
     x_resolution = abs(float(np.median(np.diff(lons)))) if len(lons) > 1 else 0.01
     y_resolution = abs(float(np.median(np.diff(lats)))) if len(lats) > 1 else 0.01
-    transform = from_origin(
+    output_transform = from_origin(
         float(lons.min()) - x_resolution / 2,
         float(lats.max()) + y_resolution / 2,
         x_resolution,
         y_resolution,
     )
-    land_cover = None
-    if portrayal_enhancements and land_cover_path and land_cover_path.exists():
-        land_cover = np.zeros(values.shape, dtype="uint8")
-        with rasterio.open(land_cover_path) as source:
-            reproject(
-                source=rasterio.band(source, 1),
-                destination=land_cover,
-                src_transform=source.transform,
-                src_crs=source.crs,
-                dst_transform=transform,
-                dst_crs="EPSG:4326",
-                src_nodata=source.nodata,
-                dst_nodata=0,
-                resampling=Resampling.nearest,
-            )
-        combustible = np.isin(land_cover, [10, 20, 30, 40])
-        values = _repair_internal_grid_gaps(values, allowed_mask=combustible)
-    elif portrayal_enhancements:
-        values = _repair_internal_grid_gaps(values)
+    output_crs = "EPSG:4326"
+    fuel_map = None
+    if portrayal_enhancements:
+        if fuel_map_path is None or not fuel_map_path.exists():
+            raise ValueError("Enhanced RISICO publication requires the active fuel map")
+        with rasterio.open(fuel_map_path) as source:
+            if source.width != values.shape[1] or source.height != values.shape[0]:
+                raise ValueError(
+                    "RISICO output and active fuel map must have identical dimensions"
+                )
+            fuel_map = source.read(1)
+            output_transform = source.transform
+            output_crs = source.crs
+            fuel_nodata = int(source.nodata) if source.nodata is not None else 255
+        combustible = (fuel_map > 0) & (fuel_map != fuel_nodata)
+        values = _repair_internal_grid_gaps(
+            values,
+            allowed_mask=combustible,
+        )
 
     if portrayal_enhancements and boundary_features:
         geometries = [
@@ -180,17 +203,43 @@ def _write_slice(
             country_mask = geometry_mask(
                 geometries,
                 out_shape=values.shape,
-                transform=transform,
+                transform=output_transform,
                 invert=True,
                 all_touched=False,
             )
-            if land_cover is not None:
-                non_burnable_land = country_mask & np.isin(
-                    land_cover, [50, 60, 70, 90, 95, 100]
+            if fuel_map is not None:
+                expected_combustible = country_mask & combustible
+                unexplained_gap = expected_combustible & ~np.isfinite(values)
+                gap_fraction = float(
+                    unexplained_gap.sum() / max(1, expected_combustible.sum())
                 )
-                permanent_water = country_mask & (land_cover == 80)
-                # Match the operational portrayal: non-burnable land is the
-                # explicit 0 kW/m class, while permanent water is transparent.
+                if gap_fraction > maximum_combustible_gap_fraction:
+                    raise ValueError(
+                        "RISICO combustible-cell coverage loss exceeds the "
+                        f"production limit: {gap_fraction:.3%} > "
+                        f"{maximum_combustible_gap_fraction:.3%}"
+                    )
+
+                permanent_water = np.zeros(values.shape, dtype=bool)
+                if water_mask_path and water_mask_path.exists():
+                    aligned_water = np.zeros(values.shape, dtype="uint8")
+                    with rasterio.open(water_mask_path) as source:
+                        reproject(
+                            source=rasterio.band(source, 1),
+                            destination=aligned_water,
+                            src_transform=source.transform,
+                            src_crs=source.crs,
+                            dst_transform=output_transform,
+                            dst_crs=output_crs,
+                            src_nodata=source.nodata,
+                            dst_nodata=0,
+                            resampling=Resampling.nearest,
+                        )
+                    permanent_water = country_mask & (aligned_water > 0)
+
+                # Match the operational portrayal: modeled non-fuel land is
+                # the explicit 0 kW/m class; permanent water remains transparent.
+                non_burnable_land = country_mask & (fuel_map == 0) & ~permanent_water
                 values = np.where(non_burnable_land, 0.0, values)
                 values = np.where(permanent_water, np.nan, values)
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -203,8 +252,8 @@ def _write_slice(
         height=clean.shape[0],
         count=1,
         dtype="float32",
-        crs="EPSG:4326",
-        transform=transform,
+        crs=output_crs,
+        transform=output_transform,
         nodata=-9999,
         compress="deflate",
     ) as target:
@@ -241,7 +290,8 @@ def publish_computed_raster(
     with rasterio.open(geotiff, "w", **raster_profile) as target:
         target.write(clean, 1)
     cog = to_cog(geotiff, f"{definition['slug']}-{stamp}")
-    dataset_id = str(uuid5(NAMESPACE_URL, f"cnrs-risico:{definition['dataset_name']}"))
+    dataset_id_seed = definition.get("dataset_id_seed", definition["dataset_name"])
+    dataset_id = str(uuid5(NAMESPACE_URL, f"cnrs-risico:{dataset_id_seed}"))
     west, south, east, north = settings.lebanon_bbox
     style = {
         "nodata": -9999,
@@ -251,6 +301,12 @@ def publish_computed_raster(
         "class_breaks": definition.get("class_breaks", []),
         "class_labels": definition.get("class_labels", []),
         "legendMode": definition.get("legend_mode"),
+        "resampling": definition.get("resampling", "nearest"),
+        "statistic": definition.get("statistic"),
+        "statistic_code": definition.get("statistic_code"),
+        "spatial_resolution": definition.get("spatial_resolution"),
+        "aggregate_default": bool(definition.get("aggregate_default", False)),
+        "classification_reference": definition.get("classification_reference"),
     }
     with db.get_conn() as conn:
         with conn.cursor() as cursor:
@@ -268,6 +324,12 @@ def publish_computed_raster(
                     %(time)s, %(time)s, %(time_step)s
                 )
                 ON CONFLICT (id) DO UPDATE SET
+                    name = EXCLUDED.name,
+                    provider = EXCLUDED.provider,
+                    category = EXCLUDED.category,
+                    data_type = EXCLUDED.data_type,
+                    format = EXCLUDED.format,
+                    access_type = EXCLUDED.access_type,
                     notes = EXCLUDED.notes,
                     bbox = EXCLUDED.bbox,
                     min_time = LEAST(datasets.min_time, EXCLUDED.min_time),
@@ -358,7 +420,8 @@ def publish_risico_outputs(
     run_time: datetime,
     settings,
     boundary_features: list[dict] | None = None,
-    land_cover_path: Path | None = None,
+    fuel_map_path: Path | None = None,
+    water_mask_path: Path | None = None,
     portrayal_enhancements: bool = False,
 ) -> tuple[PublishedRisicoAsset, ...]:
     assets: list[PublishedRisicoAsset] = []
@@ -366,9 +429,6 @@ def publish_risico_outputs(
         f"risico-{settings.risico_model_version}-{settings.risico_commit[:12]}"
     )
     west, south, east, north = settings.lebanon_bbox
-    if portrayal_enhancements and land_cover_path is None:
-        candidate = settings.data_root / "interim" / "static" / "default" / "esa-worldcover.tif"
-        land_cover_path = candidate if candidate.exists() else None
     for netcdf_path in output_files:
         if netcdf_path.suffix.lower() != ".nc":
             continue
@@ -397,7 +457,8 @@ def publish_risico_outputs(
                         np.asarray(source["longitude"].values),
                         geotiff,
                         boundary_features=boundary_features,
-                        land_cover_path=land_cover_path,
+                        fuel_map_path=fuel_map_path,
+                        water_mask_path=water_mask_path,
                         portrayal_enhancements=portrayal_enhancements,
                     )
                     run_stamp = run_time.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -405,8 +466,12 @@ def publish_risico_outputs(
                         geotiff,
                         f"risico-local-{variable_key.lower()}-run-{run_stamp}-valid-{stamp}",
                     )
+                    dataset_id_seed = definition.get(
+                        "dataset_id_seed",
+                        definition["dataset_name"],
+                    )
                     dataset_id = str(
-                        uuid5(NAMESPACE_URL, f"cnrs-risico:{definition['dataset_name']}")
+                        uuid5(NAMESPACE_URL, f"cnrs-risico:{dataset_id_seed}")
                     )
                     units = str(array.attrs.get("units") or definition["default_units"])
                     style = {
@@ -417,6 +482,7 @@ def publish_risico_outputs(
                         "class_breaks": definition.get("class_breaks", []),
                         "class_labels": definition.get("class_labels", []),
                         "legendMode": definition.get("legend_mode"),
+                        "resampling": definition.get("resampling", "nearest"),
                     }
                     with db.get_conn() as conn:
                         with conn.cursor() as cursor:
@@ -427,13 +493,19 @@ def publish_risico_outputs(
                                     license, is_free, access_type, base_url, notes,
                                     bbox, min_time, max_time, time_step_seconds
                                 ) VALUES (
-                                    %(id)s, %(name)s, 'CNRS Lebanon / CIMA RISICO',
+                                    %(id)s, %(name)s, 'CNRS Lebanon / RISICO-2023',
                                     'forecast', 'raster', 'COG', 'EUPL-1.2', true,
                                     'public', %(base_url)s, %(notes)s,
                                     ST_MakeEnvelope(%(west)s, %(south)s, %(east)s, %(north)s, 4326),
                                     %(time)s, %(time)s, 3600
                                 )
                                 ON CONFLICT (id) DO UPDATE SET
+                                    name = EXCLUDED.name,
+                                    provider = EXCLUDED.provider,
+                                    category = EXCLUDED.category,
+                                    data_type = EXCLUDED.data_type,
+                                    format = EXCLUDED.format,
+                                    access_type = EXCLUDED.access_type,
                                     notes = EXCLUDED.notes,
                                     bbox = EXCLUDED.bbox,
                                     min_time = LEAST(datasets.min_time, EXCLUDED.min_time),
@@ -445,10 +517,18 @@ def publish_risico_outputs(
                                     "name": definition["dataset_name"],
                                     "base_url": settings.risico_repository_url,
                                     "notes": (
-                                        "Locally generated research forecast using the open-source "
+                                        "Locally generated forecast using the open-source "
                                         f"RISICO {settings.risico_model_version} model profile. "
                                         f"Profile: {settings.risico_profile}. "
-                                        "Not an official CIMA, RISICO World, or DEWETRA warning product."
+                                        + (
+                                            "The PPF-adjusted fields use the configured seasonal "
+                                            "PPF input; inspect product-run lineage for its profile "
+                                            "and checksum. "
+                                            if variable_key in {"VPPF", "IPPF"}
+                                            else ""
+                                        )
+                                        + "Not an official CIMA, RISICO World, or "
+                                        "DEWETRA warning product."
                                     ),
                                     "west": west,
                                     "south": south,

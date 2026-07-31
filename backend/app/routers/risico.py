@@ -17,6 +17,7 @@ from app.risico.adapter import OfficialRisicoAdapter
 from app.risico.authorized_products import authorized_product_statuses
 from app.risico.config import get_risico_settings
 from app.risico.discovery import analyze_har
+from app.risico.parity import audit_risico_libano_parity
 from app.risico.products import FireProductKey, get_product, product_list
 from app.risico.static_sources import cnrs_local_wildfire_layers, lri_wildfire_layers
 from app.risico.tasks import run_public_ingestion
@@ -54,8 +55,7 @@ class FireProductRunRequest(BaseModel):
 def list_fire_products():
     rows = db.fetch_all(
         """
-        SELECT DISTINCT ON (product_key)
-            product_key, id AS run_id, model_run_time, execution_mode, status,
+        SELECT product_key, id AS run_id, model_run_time, execution_mode, status,
             processing_version, configuration_checksum, started_at, completed_at,
             output_count, quality_status, quality_checks, error_category,
             error_message, metadata
@@ -63,7 +63,23 @@ def list_fire_products():
         ORDER BY product_key, model_run_time DESC, created_at DESC
         """
     )
-    latest = {row["product_key"]: row for row in rows}
+    contracts = {
+        product.key.value: (
+            product.processing_version,
+            product.configuration_checksum,
+        )
+        for product in product_list()
+    }
+    latest = {}
+    for row in rows:
+        contract = contracts.get(row["product_key"])
+        if (
+            contract
+            and row["processing_version"] == contract[0]
+            and row["configuration_checksum"] == contract[1]
+            and row["product_key"] not in latest
+        ):
+            latest[row["product_key"]] = row
     catalog = {
         row["name"]: row
         for row in db.fetch_all(
@@ -86,6 +102,20 @@ def list_fire_products():
         item["available"] = bool(item["catalog"] and item["catalog"]["asset_count"])
         products.append(item)
     return {"products": products}
+
+
+@router.get("/risico/parity/libano")
+def get_risico_libano_parity(
+    run_time: str = Query(..., description="Exact UTC model run time"),
+    valid_time: str = Query(..., description="Exact UTC forecast valid time"),
+):
+    try:
+        return audit_risico_libano_parity(
+            run_time=run_time,
+            valid_time=valid_time,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.get("/risico/fire-products/{product_key}/runs")
@@ -161,17 +191,23 @@ def run_fire_product(product_key: FireProductKey, request: FireProductRunRequest
             request.valid_end.isoformat() if request.valid_end else None,
             mode,
         ]
-    elif product_key == FireProductKey.RISICO_LIBANO_AGGR:
-        task_name = "risico.aggregate_libano"
-        args = [run_time, request.local_day, mode]
-    elif product_key == FireProductKey.RISICOLEBANON:
+    elif product_key in {
+        FireProductKey.RISICOLEBANON,
+        FireProductKey.RISICOLEBANON_LOCAL_PPF,
+    }:
         if not run_time or not request.manifest_path:
             raise HTTPException(
                 status_code=422,
-                detail="model_run_time and manifest_path are required for RISICOLEBANON",
+                detail=(
+                    "model_run_time and manifest_path are required for local "
+                    "RISICO-2023 execution"
+                ),
             )
         task_name = "risico.run_risicolebanon"
         args = [run_time, request.manifest_path, mode]
+    elif product_key == FireProductKey.RISICO_LIBANO_AGGR:
+        task_name = "risico.aggregate_libano"
+        args = [run_time, request.local_day, mode]
     else:
         task_name = "risico.aggregate_risicolebanon"
         args = [run_time, request.local_day, mode]
@@ -191,7 +227,7 @@ def render_cima_risico_wms(
     width: int = Query(256, ge=1, le=512),
     height: int = Query(256, ge=1, le=512),
 ):
-    """Proxy CIMA's authoritative IPPF portrayal without exposing a generic proxy."""
+    """Proxy the external CIMA IPPF reference portrayal for parity inspection."""
     if not CIMA_RISICO_LAYER_PATTERN.fullmatch(layer):
         raise HTTPException(status_code=400, detail="Unsupported CIMA RISICO layer")
     try:

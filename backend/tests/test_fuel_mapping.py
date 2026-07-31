@@ -13,12 +13,7 @@ def test_default_fuel_mapping_does_not_invent_parameters():
 
 
 def test_research_mapping_documents_fuels_and_explicit_exclusions():
-    roots = (Path(__file__).resolve().parents[2], Path(__file__).resolve().parents[1])
-    path = next(
-        root / "config" / "risico" / "fuel_mapping_worldcover_research.yaml"
-        for root in roots
-        if (root / "config" / "risico" / "fuel_mapping_worldcover_research.yaml").exists()
-    )
+    path = Path(__file__).resolve().parent / "fixtures" / "worldcover_fuel_mapping.yaml"
     mappings = load_fuel_mapping(path)
     assert mappings[10].risico_fuel_class == "B2"
     assert mappings[20].risico_fuel_class == "S2"

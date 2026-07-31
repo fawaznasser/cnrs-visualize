@@ -16,7 +16,19 @@ from app.celery_app import celery_app
 from app.risico.adapter import OfficialRisicoAdapter
 from app.risico.aggregation import aggregate_raster
 from app.risico.config import get_risico_settings
-from app.risico.cima_wcs import ingest_cima_ippf
+from app.risico.cima_aggr_wfs import (
+    CIMA_AGGR_DATASET_ID,
+    CIMA_AGGR_VARIABLE,
+    ingest_cima_aggregate,
+)
+from app.risico.cima_wcs import (
+    CIMA_IPPF_DATASET_ID,
+    CIMA_IPPF_VARIABLE,
+    CIMA_RISICOLEBANON_DATASET_ID,
+    CIMA_RISICOLEBANON_VARIABLE,
+    ingest_cima_ippf,
+    ingest_cima_risicolebanon,
+)
 from app.risico.derived_products import load_adm1_features, publish_cnrs_fire_products
 from app.risico.discovery import GeoServerClient, parse_capabilities, persist_discovered_layers
 from app.risico.errors import ErrorCategory, PipelineError
@@ -26,21 +38,30 @@ from app.risico.official_inputs import (
     build_official_static_inputs,
     mosaic_tiles,
     prepare_official_weather,
+    resolve_state_prefix,
     write_official_config,
 )
 from app.risico.providers import EcmwfOpenWildfireAdapter
 from app.risico.publication import publish_risico_outputs
 from app.risico.publication import PublishedRisicoAsset
 from app.risico.product_execution import (
-    aggregate_risico_libano,
     aggregate_risicolebanon,
     execute_risicolebanon,
     parse_utc,
-    synchronize_risico_libano,
+)
+from app.risico.ppf import prepare_ppf_input
+from app.risico.products import FireProductKey
+from app.risico.run_tracking import (
+    finish_product_run,
+    register_catalog_output,
+    register_input,
+    start_product_run,
 )
 from app.risico.static_sources import (
+    build_jrc_surface_water_mask,
     copernicus_dem_urls,
     download_public_tiles,
+    jrc_surface_water_urls,
     reproject_local_raster,
     worldcover_urls,
 )
@@ -58,6 +79,71 @@ SCRIPT_JOBS = {
     "ingest_gfs": "run_door_gfs.py",
     "ingest_gefs": "run_door_gefs.py",
 }
+
+
+def _record_authoritative_product_run(
+    *,
+    product_key: FireProductKey,
+    execution_mode: str,
+    result: dict,
+    source_uri: str,
+    dataset_id: str,
+    variable_key: str,
+    published_key: str,
+) -> str:
+    model_run_time = parse_utc(result["latest_run"])
+    published = result.get(published_key) or []
+    run = start_product_run(
+        product_key,
+        model_run_time,
+        execution_mode=execution_mode,
+        metadata={
+            "authority": "CIMA Research Foundation / RISICO",
+            "source": source_uri,
+            "scientific_equivalence": "authoritative_provider_numeric_coverage",
+        },
+    )
+    register_input(
+        run,
+        role="authoritative_provider_service",
+        source_uri=source_uri,
+        source_time=model_run_time,
+        metadata={"transport": "WCS" if product_key == FireProductKey.RISICO_LIBANO else "WFS"},
+    )
+    for item in published:
+        valid_time = parse_utc(item["valid_time"])
+        cog_path = Path(item["cog_path"])
+        register_catalog_output(
+            run,
+            dataset_id=dataset_id,
+            variable_key=variable_key,
+            valid_time=valid_time,
+            uri=f"file://{cog_path.as_posix()}",
+            metadata={
+                "provider_identifier": item.get("coverage_id") or item.get("layer_name"),
+                "lead_time_hours": item.get("lead_time_hours"),
+            },
+        )
+    quality = "green" if published else "red"
+    finish_product_run(
+        run,
+        status="complete" if published else "failed",
+        output_count=len(published),
+        quality_status=quality,
+        quality_checks=[
+            {
+                "name": "authoritative_numeric_outputs",
+                "status": quality,
+                "count": len(published),
+                "provider": "CIMA Research Foundation / RISICO",
+            }
+        ],
+        metadata={
+            "scientific_equivalence": "authoritative_provider_numeric_coverage",
+            "provider_output_count": len(published),
+        },
+    )
+    return str(run.id)
 
 
 @celery_app.task(name="risico.discover_dewetra_services")
@@ -95,12 +181,21 @@ def ingest_cima_ippf_task(
     run_key = _utc_now().strftime("%Y%m%dT%H")
     _start_job("ingest_cima_ippf", run_key)
     try:
-        result = synchronize_risico_libano(
+        result = ingest_cima_ippf(
             settings,
             requested_run_time=parse_utc(run_time) if run_time else None,
             valid_start=parse_utc(valid_start) if valid_start else None,
             valid_end=parse_utc(valid_end) if valid_end else None,
+        )
+        result["role"] = "authoritative_operational_product"
+        result["product_run_id"] = _record_authoritative_product_run(
+            product_key=FireProductKey.RISICO_LIBANO,
             execution_mode=execution_mode,
+            result=result,
+            source_uri=result["source"],
+            dataset_id=CIMA_IPPF_DATASET_ID,
+            variable_key=CIMA_IPPF_VARIABLE,
+            published_key="published_coverages",
         )
         _finish_job(
             "ingest_cima_ippf",
@@ -112,6 +207,49 @@ def ingest_cima_ippf_task(
         return result
     except Exception as exc:
         _fail_job("ingest_cima_ippf", run_key, started, exc)
+        if isinstance(exc, PipelineError) and exc.retryable:
+            raise self.retry(exc=exc, countdown=min(900, 30 * (2 ** self.request.retries)))
+        raise
+
+
+@celery_app.task(bind=True, name="risico.ingest_cima_risicolebanon", max_retries=4)
+def ingest_cima_risicolebanon_task(
+    self,
+    run_time: str | None = None,
+    valid_start: str | None = None,
+    valid_end: str | None = None,
+    execution_mode: str = "scheduled",
+):
+    settings = get_risico_settings()
+    if not settings.cima_wcs_enabled:
+        return {"status": "disabled"}
+    started = time.monotonic()
+    run_key = _utc_now().strftime("%Y%m%dT%H")
+    job_name = "ingest_cima_risicolebanon"
+    _start_job(job_name, run_key)
+    try:
+        result = ingest_cima_risicolebanon(
+            settings,
+            requested_run_time=parse_utc(run_time) if run_time else None,
+            valid_start=parse_utc(valid_start) if valid_start else None,
+            valid_end=parse_utc(valid_end) if valid_end else None,
+        )
+        result["role"] = "authoritative_operational_product"
+        _finish_job(
+            job_name,
+            run_key,
+            started,
+            "complete",
+            metrics={
+                "published": len(result["published_coverages"]),
+                "dataset_id": CIMA_RISICOLEBANON_DATASET_ID,
+                "variable_key": CIMA_RISICOLEBANON_VARIABLE,
+                "execution_mode": execution_mode,
+            },
+        )
+        return result
+    except Exception as exc:
+        _fail_job(job_name, run_key, started, exc)
         if isinstance(exc, PipelineError) and exc.retryable:
             raise self.retry(exc=exc, countdown=min(900, 30 * (2 ** self.request.retries)))
         raise
@@ -209,7 +347,12 @@ def _register_risico_outputs(
                     "release": settings.risico_release,
                     "commit": settings.risico_commit,
                     "license": "EUPL-1.2",
-                    "warm_state": "persistent",
+                    "warm_state": settings.risico_warm_state_mode,
+                    "initialization_quality": (
+                        "deterministic_cold_start"
+                        if settings.risico_warm_state_mode == "cold_start"
+                        else "experimental_forecast_chain"
+                    ),
                     "profile": settings.risico_profile,
                     "official_warning_product": False,
                 }
@@ -397,6 +540,27 @@ def ingest_static_layers(run_key: str = "default"):
             resolution_meters=terrain_resolution,
         )
         outputs["worldcover"] = worldcover_path
+        raw_directory = settings.data_root / "raw" / "static"
+        water_tiles = download_public_tiles(
+            jrc_surface_water_urls(settings.lebanon_bbox),
+            raw_directory / "jrc-global-surface-water-2021",
+            timeout_seconds=settings.request_timeout_seconds,
+        )
+        public_water_mask = build_jrc_surface_water_mask(
+            tile_paths=water_tiles,
+            reference_path=worldcover_path,
+            destination=(
+                settings.data_root
+                / "processed"
+                / "static"
+                / run_key
+                / "jrc-permanent-water-mask.tif"
+            ),
+        )
+        outputs["water_mask"] = public_water_mask
+        effective_water_mask = (
+            settings.risico_water_mask_path or public_water_mask
+        )
         if local_sources_available:
             fuel_map = build_versioned_fuel_map(
                 land_cover_path=worldcover_path,
@@ -408,7 +572,7 @@ def ingest_static_layers(run_key: str = "default"):
                     / run_key
                     / "fuel-map"
                 ),
-                water_mask_path=settings.risico_water_mask_path,
+                water_mask_path=effective_water_mask,
                 urban_mask_path=settings.risico_urban_mask_path,
                 bare_mask_path=settings.risico_bare_mask_path,
             )
@@ -469,11 +633,21 @@ def ingest_vegetation():
             "Run risico.ingest_static_layers before vegetation preparation",
         )
     output_directory = settings.data_root / "processed" / "static" / "default" / "fuel-map"
+    public_water_mask = (
+        settings.data_root
+        / "processed"
+        / "static"
+        / "default"
+        / "jrc-permanent-water-mask.tif"
+    )
     fuel_map = build_versioned_fuel_map(
         land_cover_path=source_path,
         mapping_path=settings.risico_fuel_mapping_path,
         output_directory=output_directory,
-        water_mask_path=settings.risico_water_mask_path,
+        water_mask_path=(
+            settings.risico_water_mask_path
+            or (public_water_mask if public_water_mask.exists() else None)
+        ),
         urban_mask_path=settings.risico_urban_mask_path,
         bare_mask_path=settings.risico_bare_mask_path,
     )
@@ -490,7 +664,7 @@ def ingest_vegetation():
 @celery_app.task(name="risico.ingest_firms")
 def ingest_firms(hours: int = 24, sources: list[str] | None = None):
     settings = get_risico_settings()
-    days = max(1, min(10, (hours + 23) // 24))
+    days = max(1, min(5, (hours + 23) // 24))
     client = FirmsClient(settings.firms_api_key, settings.request_timeout_seconds)
     detections = []
     source_counts = {}
@@ -646,20 +820,26 @@ def run_risico_model(run_time: str, manifest_path: str):
     )
     run_directory = settings.data_root / "processed" / "risico" / run_key
     output_directory = run_directory / "outputs"
+    ppf = prepare_ppf_input(
+        static=static,
+        output_directory=run_directory / "inputs" / "ppf",
+        source_path=settings.risico_ppf_path,
+    )
     official_weather_path = run_directory / "inputs" / "weather.nc"
     first_time = prepare_official_weather(
         Path(manifest_path),
         official_weather_path,
         target_grid_path=worldcover_path,
+        spatial_mode="engine_nearest",
     )
     config_path = write_official_config(
         static=static,
-        state_prefix=(
-            settings.data_root
-            / "state"
-            / "risico"
-            / str(fuel_map["profile"])
-            / "state0RISICO_"
+        ppf_path=ppf.path,
+        state_prefix=resolve_state_prefix(
+            data_root=settings.data_root,
+            fuel_profile=str(fuel_map["profile"]),
+            run_key=run_key,
+            mode=settings.risico_warm_state_mode,
         ),
         output_directory=output_directory,
         config_path=run_directory / "configuration.yml",
@@ -682,13 +862,20 @@ def run_risico_model(run_time: str, manifest_path: str):
         run_time=run_datetime,
         settings=settings,
         boundary_features=boundary_features,
-        portrayal_enhancements=False,
+        fuel_map_path=Path(fuel_map["output_path"]),
+        water_mask_path=(
+            settings.risico_water_mask_path
+            or static_directory / "jrc-permanent-water-mask.tif"
+        ),
+        portrayal_enhancements=True,
     )
     return {
         "status": "complete",
         "run_id": run_id,
         "output_files": [str(path) for path in result.output_files],
         "published_assets": [str(asset.cog_path) for asset in published],
+        "ppf": ppf.metadata(),
+        "warm_state_mode": settings.risico_warm_state_mode,
         "cnrs_product_assets": [],
     }
 
@@ -713,27 +900,6 @@ def run_operational_cycle():
         execution_mode="scheduled",
         executor=run_risico_model.run,
     )
-
-
-def _latest_asset_run(dataset_name: str) -> datetime:
-    row = db.fetch_one(
-        """
-        SELECT MAX(a.model_run_time) AS model_run_time
-        FROM datasets d
-        JOIN dataset_assets a ON a.dataset_id = d.id
-        WHERE d.name = %(dataset_name)s
-          AND a.asset_type = 'raster_cog'
-          AND a.model_run_time IS NOT NULL
-        """,
-        {"dataset_name": dataset_name},
-    )
-    if not row or not row["model_run_time"]:
-        raise PipelineError(
-            ErrorCategory.PRODUCT_NOT_FOUND,
-            f"No source run is available for {dataset_name}",
-            retryable=True,
-        )
-    return row["model_run_time"]
 
 
 def _latest_complete_daily_run(dataset_name: str, *, minimum_slices: int = 4) -> datetime:
@@ -778,20 +944,23 @@ def aggregate_risico_libano_task(
     execution_mode: str = "scheduled",
 ):
     settings = get_risico_settings()
-    model_run_time = (
-        parse_utc(run_time)
-        if run_time
-        else _latest_complete_daily_run(
-            "RISICO Lebanon Operational Fireline Intensity - PPF"
-        )
-    )
     try:
-        return aggregate_risico_libano(
+        result = ingest_cima_aggregate(
             settings,
-            model_run_time=model_run_time,
-            local_day=local_day,
-            execution_mode=execution_mode,
+            requested_run_time=parse_utc(run_time) if run_time else None,
+            requested_valid_day=local_day,
         )
+        result["role"] = "authoritative_operational_product"
+        result["product_run_id"] = _record_authoritative_product_run(
+            product_key=FireProductKey.RISICO_LIBANO_AGGR,
+            execution_mode=execution_mode,
+            result=result,
+            source_uri=result["source"],
+            dataset_id=CIMA_AGGR_DATASET_ID,
+            variable_key=CIMA_AGGR_VARIABLE,
+            published_key="published",
+        )
+        return result
     except PipelineError as exc:
         if exc.retryable:
             raise self.retry(exc=exc, countdown=min(900, 30 * (2 ** self.request.retries)))
@@ -831,7 +1000,7 @@ def aggregate_risicolebanon_task(
     model_run_time = (
         parse_utc(run_time)
         if run_time
-        else _latest_complete_daily_run("RISICO Local Potential Fireline Intensity")
+        else _latest_complete_daily_run("RISICOLEBANON", minimum_slices=1)
     )
     try:
         return aggregate_risicolebanon(
@@ -952,12 +1121,29 @@ def publish_rasters_task(source_paths: list[str]):
     return {"published_product_count": len(published), "assets": published}
 
 
+def _forecast_freshness(
+    now: datetime,
+    model_run: datetime | None,
+) -> tuple[str, int | None]:
+    if model_run is None:
+        return "red", None
+    latency = max(0, int((now - model_run).total_seconds()))
+    if latency <= 12 * 3600:
+        return "green", latency
+    if latency <= 36 * 3600:
+        return "yellow", latency
+    return "red", latency
+
+
 @celery_app.task(name="risico.generate_quality_report")
 def generate_quality_report():
     settings = get_risico_settings()
     latest = db.fetch_all(
         """
-        SELECT source_provider, source_product, MAX(valid_time) AS latest
+        SELECT source_provider, source_product,
+               MAX(model_run_time) AS latest_model_run,
+               MAX(valid_time) AS latest_valid_time,
+               MAX(retrieval_time) AS latest_retrieval
         FROM forecast_fields
         GROUP BY source_provider, source_product
         """
@@ -965,8 +1151,8 @@ def generate_quality_report():
     now = _utc_now()
     reports = []
     for row in latest:
-        latency = int((now - row["latest"]).total_seconds()) if row["latest"] else None
-        status = "green" if latency is not None and latency <= 12 * 3600 else "yellow" if latency is not None and latency <= 36 * 3600 else "red"
+        source_time = row["latest_model_run"]
+        status, latency = _forecast_freshness(now, source_time)
         component = f"{row['source_provider']}:{row['source_product']}"
         db.execute(
             """
@@ -976,9 +1162,16 @@ def generate_quality_report():
             {
                 "component": component,
                 "status": status,
-                "latest": row["latest"],
+                "latest": source_time,
                 "latency": latency,
-                "details": Json({"bbox": settings.lebanon_bbox}),
+                "details": Json(
+                    {
+                        "bbox": settings.lebanon_bbox,
+                        "latest_valid_time": row["latest_valid_time"],
+                        "latest_retrieval_time": row["latest_retrieval"],
+                        "freshness_basis": "model_run_time",
+                    }
+                ),
             },
         )
         reports.append({"component": component, "status": status, "latency_seconds": latency})

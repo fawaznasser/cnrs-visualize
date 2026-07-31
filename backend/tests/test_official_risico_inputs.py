@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import numpy as np
+import pytest
 import xarray as xr
 import rasterio
 from rasterio.transform import from_origin
@@ -9,14 +10,25 @@ from app.risico.official_inputs import (
     OfficialStaticInputs,
     build_official_static_inputs,
     prepare_official_weather,
+    resolve_state_prefix,
     write_official_config,
 )
+from app.risico.errors import ErrorCategory, PipelineError
 from app.risico.static_sources import (
     copernicus_dem_urls,
     lri_wildfire_layers,
     worldcover_urls,
 )
 from app.risico.publication import _repair_internal_grid_gaps, _write_slice
+
+
+def _runtime_config_path(name: str) -> Path:
+    roots = (Path(__file__).resolve().parents[2], Path(__file__).resolve().parents[1])
+    return next(
+        root / "config" / "risico" / name
+        for root in roots
+        if (root / "config" / "risico" / name).exists()
+    )
 
 
 def test_public_static_urls_cover_lebanon_bbox():
@@ -51,8 +63,11 @@ def test_official_config_uses_real_risico_contract(tmp_path):
         vegetation_path=tmp_path / "vegetation.txt",
         cell_count=1,
     )
+    ppf = tmp_path / "ppf.txt"
+    ppf.write_text("1 1\n", encoding="ascii")
     path = write_official_config(
         static=static,
+        ppf_path=ppf,
         state_prefix=tmp_path / "state" / "state0_",
         output_directory=tmp_path / "output",
         config_path=tmp_path / "config.yml",
@@ -63,6 +78,60 @@ def test_official_config_uses_real_risico_contract(tmp_path):
     assert "internal_name: T" in text
     assert "name: temperature_2m" in text
     assert "model_version: v2025" in text
+    assert f"ppf_file: {ppf}" in text
+    assert "warm_state_hour: 0" in text
+    assert "warm_state_lag_days: 1" in text
+
+
+def test_official_config_rejects_impossible_warm_state_hour(tmp_path):
+    static = OfficialStaticInputs(
+        cells_path=tmp_path / "cells.txt",
+        grid_path=tmp_path / "grid.txt",
+        vegetation_path=tmp_path / "vegetation.txt",
+        cell_count=1,
+    )
+
+    with pytest.raises(PipelineError) as error:
+        write_official_config(
+            static=static,
+            state_prefix=tmp_path / "state" / "state0_",
+            output_directory=tmp_path / "output",
+            config_path=tmp_path / "config.yml",
+            output_variables=("I",),
+            warm_state_hour=24,
+        )
+
+    assert error.value.category == ErrorCategory.CONFIGURATION_ERROR
+
+
+def test_cold_start_state_is_isolated_by_model_run(tmp_path):
+    first = resolve_state_prefix(
+        data_root=tmp_path,
+        fuel_profile="fuel-v1",
+        run_key="20260721T000000Z",
+        mode="cold_start",
+    )
+    second = resolve_state_prefix(
+        data_root=tmp_path,
+        fuel_profile="fuel-v1",
+        run_key="20260722T000000Z",
+        mode="cold_start",
+    )
+
+    assert first != second
+    assert "risico-cold-start" in str(first)
+
+
+def test_forecast_chain_state_is_explicitly_experimental(tmp_path):
+    state = resolve_state_prefix(
+        data_root=tmp_path,
+        fuel_profile="fuel-v1",
+        run_key="20260721T000000Z",
+        mode="forecast_chain_experimental",
+    )
+
+    assert "risico-experimental" in str(state)
+    assert "20260721T000000Z" not in str(state)
 
 
 def test_prepare_weather_adds_zero_precipitation_when_absent(tmp_path):
@@ -200,6 +269,160 @@ def test_prepare_weather_accepts_an_already_aligned_risico_grid(tmp_path):
         assert prepared["temperature_2m"].shape == (1, 3, 3)
 
 
+def test_prepare_weather_interpolates_a_stored_rectilinear_mesh(tmp_path):
+    source = tmp_path / "stored-coarse-grid.nc"
+    destination = tmp_path / "prepared-grid.nc"
+    target_grid = tmp_path / "target-grid.tif"
+    source_latitudes = np.asarray([33.5, 34.5], dtype="float32")
+    source_longitudes = np.asarray([35.0, 36.0], dtype="float32")
+    longitude_grid, latitude_grid = np.meshgrid(
+        source_longitudes,
+        source_latitudes,
+    )
+    values = np.asarray([[[0.0, 10.0], [20.0, 30.0]]], dtype="float32")
+    dataset = xr.Dataset(
+        {
+            "temperature_2m": (("time", "y", "x"), values),
+            "relative_humidity_2m": (("time", "y", "x"), values + 30),
+            "u_wind_10m": (("time", "y", "x"), values + 1),
+            "v_wind_10m": (("time", "y", "x"), values + 2),
+        },
+        coords={
+            "time": [np.datetime64("2026-07-21T00:00:00")],
+            "latitude": (("y", "x"), latitude_grid),
+            "longitude": (("y", "x"), longitude_grid),
+        },
+    )
+    dataset.to_netcdf(source)
+    with rasterio.open(
+        target_grid,
+        "w",
+        driver="GTiff",
+        height=3,
+        width=3,
+        count=1,
+        dtype="uint8",
+        crs="EPSG:4326",
+        transform=from_origin(34.75, 34.75, 0.5, 0.5),
+        nodata=0,
+    ) as target:
+        target.write(np.ones((3, 3), dtype="uint8"), 1)
+
+    prepare_official_weather(source, destination, target_grid_path=target_grid)
+
+    with xr.open_dataset(destination) as prepared:
+        assert prepared.attrs["risico_spatial_interpolation"] == "bilinear"
+        assert prepared["temperature_2m"].shape == (1, 3, 3)
+        assert prepared["temperature_2m"].isel(time=0, y=1, x=1).item() == 15.0
+
+
+def test_prepare_weather_reuses_a_stored_mesh_for_engine_sampling(tmp_path):
+    source = tmp_path / "stored-coarse-grid.nc"
+    destination = tmp_path / "prepared-grid.nc"
+    target_grid = tmp_path / "target-grid.tif"
+    source_latitudes = np.asarray([33.0, 34.0, 35.0], dtype="float32")
+    source_longitudes = np.asarray([34.5, 35.5, 36.5], dtype="float32")
+    longitude_grid, latitude_grid = np.meshgrid(
+        source_longitudes,
+        source_latitudes,
+    )
+    values = np.ones((1, 3, 3), dtype="float32")
+    xr.Dataset(
+        {
+            "temperature_2m": (("time", "y", "x"), values * 30),
+            "relative_humidity_2m": (("time", "y", "x"), values * 40),
+            "u_wind_10m": (("time", "y", "x"), values * 2),
+            "v_wind_10m": (("time", "y", "x"), values),
+        },
+        coords={
+            "time": [np.datetime64("2026-07-21T00:00:00")],
+            "latitude": (("y", "x"), latitude_grid),
+            "longitude": (("y", "x"), longitude_grid),
+        },
+    ).to_netcdf(source)
+    with rasterio.open(
+        target_grid,
+        "w",
+        driver="GTiff",
+        height=2,
+        width=2,
+        count=1,
+        dtype="uint8",
+        crs="EPSG:4326",
+        transform=from_origin(34.75, 34.75, 0.5, 0.5),
+        nodata=0,
+    ) as target:
+        target.write(np.ones((2, 2), dtype="uint8"), 1)
+
+    prepare_official_weather(
+        source,
+        destination,
+        target_grid_path=target_grid,
+        spatial_mode="engine_nearest",
+    )
+
+    with xr.open_dataset(destination) as prepared:
+        assert prepared.attrs["risico_spatial_sampling"] == "engine_nearest_neighbor"
+        assert prepared["temperature_2m"].shape == (1, 3, 3)
+
+
+def test_prepare_weather_keeps_native_grid_for_engine_sampling(tmp_path):
+    source = tmp_path / "normalized-native-grid.nc"
+    destination = tmp_path / "official-native-grid.nc"
+    target_grid = tmp_path / "target-grid.tif"
+    latitudes = np.arange(30.0, 39.0, dtype="float32")
+    longitudes = np.arange(31.0, 41.0, dtype="float32")
+    values = np.arange(
+        len(latitudes) * len(longitudes), dtype="float32"
+    ).reshape(1, len(latitudes), len(longitudes))
+    dataset = xr.Dataset(
+        {
+            "temperature_2m": (("time", "latitude", "longitude"), values),
+            "relative_humidity_2m": (
+                ("time", "latitude", "longitude"),
+                values + 30,
+            ),
+            "u_wind_10m": (("time", "latitude", "longitude"), values + 1),
+            "v_wind_10m": (("time", "latitude", "longitude"), values + 2),
+            "unused_field": (("time", "latitude", "longitude"), values + 3),
+        },
+        coords={
+            "time": [np.datetime64("2026-07-21T00:00:00")],
+            "latitude": latitudes,
+            "longitude": longitudes,
+        },
+    )
+    dataset.to_netcdf(source)
+    with rasterio.open(
+        target_grid,
+        "w",
+        driver="GTiff",
+        height=6,
+        width=6,
+        count=1,
+        dtype="uint8",
+        crs="EPSG:4326",
+        transform=from_origin(34.5, 35.5, 0.25, 0.25),
+        nodata=0,
+    ) as target:
+        target.write(np.ones((6, 6), dtype="uint8"), 1)
+
+    prepare_official_weather(
+        source,
+        destination,
+        target_grid_path=target_grid,
+        spatial_mode="engine_nearest",
+    )
+
+    with xr.open_dataset(destination) as prepared:
+        assert prepared.attrs["risico_spatial_sampling"] == "engine_nearest_neighbor"
+        assert prepared.attrs["risico_target_grid_shape"] == "6x6"
+        assert prepared.attrs["risico_weather_grid_shape"] == "3x3"
+        assert prepared["temperature_2m"].shape == (1, 3, 3)
+        assert prepared["latitude"].dims == ("y", "x")
+        assert "unused_field" not in prepared
+
+
 def test_risico_slice_writer_orients_north_up(tmp_path):
     path = tmp_path / "slice.tif"
     _write_slice(
@@ -230,7 +453,8 @@ def test_risico_publication_repairs_narrow_seams_only():
 
 def test_risico_fireline_portrayal_distinguishes_non_burnable_land_from_water(tmp_path):
     path = tmp_path / "fireline.tif"
-    land_cover_path = tmp_path / "land-cover.tif"
+    fuel_map_path = tmp_path / "fuel-map.tif"
+    water_mask_path = tmp_path / "water-mask.tif"
     cover_profile = {
         "driver": "GTiff",
         "height": 3,
@@ -239,13 +463,18 @@ def test_risico_fireline_portrayal_distinguishes_non_burnable_land_from_water(tm
         "dtype": "uint8",
         "crs": "EPSG:4326",
         "transform": from_origin(34, 35, 1, 1),
-        "nodata": 0,
+        "nodata": 255,
     }
-    cover = np.full((3, 3), 60, dtype="uint8")
-    cover[1, 1] = 50
-    cover[1, 2] = 80
-    with rasterio.open(land_cover_path, "w", **cover_profile) as target:
-        target.write(cover, 1)
+    fuel = np.ones((3, 3), dtype="uint8")
+    fuel[1, 1:] = 0
+    with rasterio.open(fuel_map_path, "w", **cover_profile) as target:
+        target.write(fuel, 1)
+        target.update_tags(1, class_0="NON_FUEL", class_1="B2")
+    water_profile = {**cover_profile, "nodata": 0}
+    water = np.zeros((3, 3), dtype="uint8")
+    water[1, 2] = 1
+    with rasterio.open(water_mask_path, "w", **water_profile) as target:
+        target.write(water, 1)
     boundary = [{
         "type": "Feature",
         "properties": {},
@@ -255,20 +484,63 @@ def test_risico_fireline_portrayal_distinguishes_non_burnable_land_from_water(tm
         },
     }]
     _write_slice(
-        np.full((3, 3), np.nan, dtype="float32"),
+        np.asarray(
+            [[10, 10, 10], [10, np.nan, np.nan], [10, 10, 10]],
+            dtype="float32",
+        ),
         np.asarray([32.5, 33.5, 34.5]),
         np.asarray([34.5, 35.5, 36.5]),
         path,
         boundary_features=boundary,
-        land_cover_path=land_cover_path,
+        fuel_map_path=fuel_map_path,
+        water_mask_path=water_mask_path,
         portrayal_enhancements=True,
     )
 
     with rasterio.open(path) as source:
         values = source.read(1)
-        assert values[0, 0] == 0
+        assert values[0, 0] == 10
         assert values[1, 1] == 0
         assert values[1, 2] == source.nodata
+        assert source.transform == cover_profile["transform"]
+
+
+def test_risico_publication_rejects_excessive_combustible_coverage_loss(tmp_path):
+    fuel_map_path = tmp_path / "fuel-map.tif"
+    profile = {
+        "driver": "GTiff",
+        "height": 5,
+        "width": 5,
+        "count": 1,
+        "dtype": "uint8",
+        "crs": "EPSG:4326",
+        "transform": from_origin(34, 35, 0.2, 0.2),
+        "nodata": 255,
+    }
+    with rasterio.open(fuel_map_path, "w", **profile) as target:
+        target.write(np.ones((5, 5), dtype="uint8"), 1)
+    boundary = [{
+        "type": "Feature",
+        "properties": {},
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[[34, 34], [35, 34], [35, 35], [34, 35], [34, 34]]],
+        },
+    }]
+
+    with pytest.raises(
+        ValueError,
+        match="combustible-cell coverage loss exceeds the production limit",
+    ):
+        _write_slice(
+            np.full((5, 5), np.nan, dtype="float32"),
+            np.linspace(34.1, 34.9, 5),
+            np.linspace(34.1, 34.9, 5),
+            tmp_path / "invalid.tif",
+            boundary_features=boundary,
+            fuel_map_path=fuel_map_path,
+            portrayal_enhancements=True,
+        )
 
 
 def test_static_cells_are_clipped_to_supplied_country_boundary(tmp_path):
@@ -293,13 +565,13 @@ def test_static_cells_are_clipped_to_supplied_country_boundary(tmp_path):
         with rasterio.open(path, "w", **profile) as target:
             target.write(values, 1)
 
-    config_directory = Path(__file__).parents[1] / "config" / "risico"
+    config_directory = Path(__file__).resolve().parent / "fixtures"
     result = build_official_static_inputs(
         slope_path=slope_path,
         aspect_path=aspect_path,
         land_cover_path=cover_path,
-        fuel_mapping_path=config_directory / "fuel_mapping_worldcover_research.yaml",
-        vegetation_path=config_directory / "vegetation_risico_2025_research.txt",
+        fuel_mapping_path=config_directory / "worldcover_fuel_mapping.yaml",
+        vegetation_path=_runtime_config_path("vegetation_risico_2025_research.txt"),
         output_directory=tmp_path / "official",
         boundary_features=[
             {
@@ -346,13 +618,13 @@ def test_static_grid_follows_geographic_land_cover_not_projected_terrain(tmp_pat
     with rasterio.open(cover_path, "w", **cover_profile) as target:
         target.write(np.full((4, 5), 10, dtype="float32"), 1)
 
-    config_directory = Path(__file__).parents[1] / "config" / "risico"
+    config_directory = Path(__file__).resolve().parent / "fixtures"
     result = build_official_static_inputs(
         slope_path=slope_path,
         aspect_path=aspect_path,
         land_cover_path=cover_path,
-        fuel_mapping_path=config_directory / "fuel_mapping_worldcover_research.yaml",
-        vegetation_path=config_directory / "vegetation_risico_2025_research.txt",
+        fuel_mapping_path=config_directory / "worldcover_fuel_mapping.yaml",
+        vegetation_path=_runtime_config_path("vegetation_risico_2025_research.txt"),
         output_directory=tmp_path / "official-geographic",
     )
 

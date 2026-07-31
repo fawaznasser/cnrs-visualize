@@ -4,6 +4,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from urllib.parse import quote, urlencode, urlparse
 
+import numpy as np
 import rasterio
 import requests
 from rasterio.warp import Resampling, calculate_default_transform, reproject
@@ -17,6 +18,11 @@ WORLDCOVER_BASE_URL = (
 COPERNICUS_DEM_BASE_URL = (
     "https://copernicus-dem-30m.s3.eu-central-1.amazonaws.com"
 )
+JRC_GSW_BASE_URL = (
+    "https://storage.googleapis.com/global-surface-water/"
+    "downloads2021/occurrence"
+)
+JRC_GSW_VERSION = "v1_4_2021"
 LRI_ARCGIS_OWNER = "Lebanon Reforestation Initiative"
 LRI_WILDFIRE_WEBMAP_URL = (
     "https://www.arcgis.com/apps/mapviewer/index.html"
@@ -322,6 +328,104 @@ def worldcover_urls(
         )
         for lat, lon in sorted(tiles)
     ]
+
+
+def jrc_surface_water_urls(
+    bbox: tuple[float, float, float, float],
+) -> list[str]:
+    """Return the version-pinned 10-degree JRC occurrence tiles for a bbox."""
+    def coordinate(value: int, positive: str, negative: str) -> str:
+        return f"{abs(value)}{positive if value >= 0 else negative}"
+
+    west, south, east, north = bbox
+    lon_starts = range(
+        math.floor(west / 10) * 10,
+        math.ceil(east / 10) * 10,
+        10,
+    )
+    lat_bottoms = range(
+        math.floor(south / 10) * 10,
+        math.ceil(north / 10) * 10,
+        10,
+    )
+    return [
+        (
+            f"{JRC_GSW_BASE_URL}/occurrence_"
+            f"{coordinate(lon, 'E', 'W')}_"
+            f"{coordinate(lat_bottom + 10, 'N', 'S')}"
+            f"{JRC_GSW_VERSION}.tif"
+        )
+        for lat_bottom in lat_bottoms
+        for lon in lon_starts
+    ]
+
+
+def build_jrc_surface_water_mask(
+    *,
+    tile_paths: list[Path],
+    reference_path: Path,
+    destination: Path,
+    occurrence_threshold: int = 50,
+) -> Path:
+    """Align JRC occurrence to a reference grid and classify persistent water."""
+    if not 1 <= occurrence_threshold <= 100:
+        raise ValueError("occurrence_threshold must be between 1 and 100")
+    if not tile_paths:
+        raise PipelineError(
+            ErrorCategory.PRODUCT_NOT_FOUND,
+            "No JRC Global Surface Water tiles were provided",
+        )
+
+    with rasterio.open(reference_path) as reference:
+        profile = reference.profile.copy()
+        shape = (reference.height, reference.width)
+        maximum_occurrence = np.zeros(shape, dtype=np.uint8)
+        observed = np.zeros(shape, dtype=bool)
+
+        for tile_path in tile_paths:
+            with rasterio.open(tile_path) as source:
+                aligned = np.full(shape, 255, dtype=np.uint8)
+                reproject(
+                    source=rasterio.band(source, 1),
+                    destination=aligned,
+                    src_transform=source.transform,
+                    src_crs=source.crs,
+                    src_nodata=255,
+                    dst_transform=reference.transform,
+                    dst_crs=reference.crs,
+                    dst_nodata=255,
+                    resampling=Resampling.nearest,
+                )
+                valid = aligned <= 100
+                maximum_occurrence[valid] = np.maximum(
+                    maximum_occurrence[valid],
+                    aligned[valid],
+                )
+                observed |= valid
+
+        water_mask = (
+            observed & (maximum_occurrence >= occurrence_threshold)
+        ).astype(np.uint8)
+        profile.update(
+            count=1,
+            dtype="uint8",
+            nodata=0,
+            compress="deflate",
+            tiled=True,
+            photometric="minisblack",
+        )
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with rasterio.open(destination, "w", **profile) as target:
+            target.write(water_mask, 1)
+            target.update_tags(
+                source="EC JRC/Google Global Surface Water",
+                source_version=JRC_GSW_VERSION,
+                source_variable="occurrence",
+                occurrence_threshold_percent=occurrence_threshold,
+                categorical="true",
+                resampling="nearest",
+            )
+    return destination
 
 
 def download_public_tiles(

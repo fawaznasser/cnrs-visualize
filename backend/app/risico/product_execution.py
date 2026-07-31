@@ -1,33 +1,33 @@
 from __future__ import annotations
 
-from collections import defaultdict
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Callable
 from zoneinfo import ZoneInfo
 
 import numpy as np
 import rasterio
 
 from app import db
-from app.risico.aggregation import daily_persistence
-from app.risico.cima_wcs import (
-    CimaRisicoWcsClient,
-    ingest_cima_ippf,
-    publish_cima_ippf_aggregates_from_catalog,
-)
 from app.risico.config import RisicoSettings
-from app.risico.derived_products import PERSISTENCE_DEFINITIONS
 from app.risico.errors import ErrorCategory, PipelineError
 from app.risico.products import FireProductKey, get_product
 from app.risico.publication import publish_computed_raster
 from app.risico.run_tracking import (
     fail_product_run,
     finish_product_run,
-    record_event,
     register_catalog_output,
     register_input,
     start_product_run,
+)
+from app.risico.storage import sha256_file
+from app.risico.zonal_rate_of_spread import (
+    RESOLUTIONS,
+    STATISTICS,
+    aggregate_definition,
+    aggregate_rate_of_spread_statistics,
+    aggregate_variable_key,
+    load_boundary_collection,
 )
 
 
@@ -45,274 +45,118 @@ def parse_utc(value: str | datetime) -> datetime:
     return parsed.astimezone(timezone.utc)
 
 
-def synchronize_risico_libano(
-    settings: RisicoSettings,
-    *,
-    requested_run_time: datetime | None = None,
-    valid_start: datetime | None = None,
-    valid_end: datetime | None = None,
-    execution_mode: str = "scheduled",
-) -> dict:
-    client = CimaRisicoWcsClient(
-        settings.cima_wcs_url,
-        settings.request_timeout_seconds,
-    )
-    coverages = client.discover_ippf()
-    available_runs = sorted({item.run_time for item in coverages})
-    run_time = requested_run_time or available_runs[-1]
-    run = start_product_run(
-        FireProductKey.RISICO_LIBANO,
-        run_time,
-        execution_mode=execution_mode,
-        requested_valid_start=valid_start,
-        requested_valid_end=valid_end,
-        metadata={"service": settings.cima_wcs_url, "interface": "OGC WCS"},
-    )
-    try:
-        record_event(run, "discovery", "complete", {"coverage_count": len(coverages)})
-        result = ingest_cima_ippf(
-            settings,
-            requested_run_time=run_time,
-            valid_start=valid_start,
-            valid_end=valid_end,
-            include_aggregates=False,
-        )
-        checks = []
-        for item in result["published_coverages"]:
-            valid_time = parse_utc(item["valid_time"])
-            uri = f"file://{Path(item['cog_path']).as_posix()}"
-            register_input(
-                run,
-                role="authoritative_wcs_coverage",
-                source_uri=f"{settings.cima_wcs_url}#{item['coverage_id']}",
-                source_time=valid_time,
-                metadata={"coverage_id": item["coverage_id"]},
-            )
-            dataset = get_product(FireProductKey.RISICO_LIBANO)
-            dataset_row = db.fetch_one(
-                "SELECT id FROM datasets WHERE name = %(name)s",
-                {"name": dataset.dataset_name},
-            )
-            if dataset_row:
-                register_catalog_output(
-                    run,
-                    dataset_id=str(dataset_row["id"]),
-                    variable_key=dataset.variable_key,
-                    valid_time=valid_time,
-                    uri=uri,
-                    metadata={"lead_time_hours": item["lead_time_hours"]},
-                )
-            checks.append(
-                {
-                    "valid_time": item["valid_time"],
-                    "valid_cells": item["valid_cells"],
-                    "minimum": item["minimum"],
-                    "maximum": item["maximum"],
-                    "status": "green" if item["valid_cells"] > 0 else "red",
-                }
-            )
-        quality = "green" if checks and all(item["status"] == "green" for item in checks) else "red"
-        finish_product_run(
-            run,
-            status="complete" if quality == "green" else "partial",
-            output_count=len(checks),
-            quality_status=quality,
-            quality_checks=checks,
-        )
-        return {**result, "product_run_id": str(run.id), "quality_status": quality}
-    except Exception as exc:
-        category = (
-            exc.category.value
-            if isinstance(exc, PipelineError)
-            else ErrorCategory.SOURCE_UNAVAILABLE.value
-        )
-        fail_product_run(run, exc, category=category)
-        raise
-
-
-def aggregate_risico_libano(
-    settings: RisicoSettings,
-    *,
+def _local_asset_rows(
     model_run_time: datetime,
-    local_day: str | None = None,
-    execution_mode: str = "scheduled",
-) -> dict:
-    run = start_product_run(
-        FireProductKey.RISICO_LIBANO_AGGR,
-        model_run_time,
-        execution_mode=execution_mode,
-        metadata={"local_day": local_day, "timezone": "Asia/Beirut"},
-    )
-    try:
-        outputs = publish_cima_ippf_aggregates_from_catalog(
-            settings,
-            requested_run_time=model_run_time,
-            requested_local_day=local_day,
-        )
-        if not outputs:
-            raise PipelineError(
-                ErrorCategory.MISSING_FORECAST_STEPS,
-                "No complete authoritative IPPF day is available for aggregation",
-                retryable=True,
-            )
-        product = get_product(FireProductKey.RISICO_LIBANO_AGGR)
-        dataset = db.fetch_one(
-            "SELECT id FROM datasets WHERE name = %(name)s",
-            {"name": product.dataset_name},
-        )
-        checks = []
-        for output in outputs:
-            valid_time = parse_utc(output["valid_time"])
-            uri = f"file://{Path(output['cog_path']).as_posix()}"
-            register_input(
-                run,
-                role="risico_libano_slice_set",
-                source_uri=f"catalog://{get_product(FireProductKey.RISICO_LIBANO).dataset_name}",
-                source_time=valid_time,
-                metadata={"source_slices": output["source_slices"]},
-            )
-            if dataset:
-                register_catalog_output(
-                    run,
-                    dataset_id=str(dataset["id"]),
-                    variable_key=product.variable_key,
-                    valid_time=valid_time,
-                    uri=uri,
-                    metadata={"source_slices": output["source_slices"]},
-                )
-            checks.append(
-                {
-                    "valid_time": output["valid_time"],
-                    "source_slices": output["source_slices"],
-                    "status": "green" if output["source_slices"] >= 4 else "yellow",
-                }
-            )
-        quality = "green" if all(item["status"] == "green" for item in checks) else "yellow"
-        finish_product_run(
-            run,
-            status="complete",
-            output_count=len(outputs),
-            quality_status=quality,
-            quality_checks=checks,
-        )
-        return {
-            "status": "complete",
-            "product_run_id": str(run.id),
-            "quality_status": quality,
-            "published": outputs,
-        }
-    except Exception as exc:
-        category = (
-            exc.category.value
-            if isinstance(exc, PipelineError)
-            else ErrorCategory.OUTPUT_VALIDATION_FAILED.value
-        )
-        fail_product_run(run, exc, category=category)
-        raise
-
-
-def _local_fli_rows(model_run_time: datetime) -> list[dict]:
+    *,
+    dataset_name: str,
+    variable_key: str,
+) -> list[dict]:
     return db.fetch_all(
         """
         SELECT a.time, a.uri, a.checksum
         FROM datasets d
         JOIN dataset_assets a ON a.dataset_id = d.id
-        WHERE d.name = 'RISICO Local Potential Fireline Intensity'
-          AND a.variable_key = 'I'
+        WHERE d.name = %(dataset_name)s
+          AND a.variable_key = %(variable_key)s
           AND a.asset_type = 'raster_cog'
           AND a.model_run_time = %(run_time)s
         ORDER BY a.time
         """,
-        {"run_time": model_run_time},
+        {
+            "dataset_name": dataset_name,
+            "variable_key": variable_key,
+            "run_time": model_run_time,
+        },
     )
 
 
-def _aggregate_local_day(
+def _local_rate_of_spread_rows(model_run_time: datetime) -> list[dict]:
+    return _local_asset_rows(
+        model_run_time,
+        dataset_name="RISICOLEBANON",
+        variable_key="V",
+    )
+
+
+def _aggregate_local_rate_of_spread(
     settings: RisicoSettings,
     *,
     model_run_time: datetime,
     local_day: str | None,
 ) -> list[dict]:
-    rows = _local_fli_rows(model_run_time)
+    rows = _local_rate_of_spread_rows(model_run_time)
     if not rows:
         raise PipelineError(
             ErrorCategory.PRODUCT_NOT_FOUND,
-            f"No local FLI assets exist for run {model_run_time.isoformat()}",
+            f"No local RISICOLEBANON Rate of Spread assets exist for run "
+            f"{model_run_time.isoformat()}",
         )
     zone = ZoneInfo("Asia/Beirut")
-    grouped: dict[str, list[dict]] = defaultdict(list)
-    for row in rows:
-        grouped[row["time"].astimezone(zone).date().isoformat()].append(row)
+    if local_day:
+        rows = [
+            row
+            for row in rows
+            if row["time"].astimezone(zone).date().isoformat() == local_day
+        ]
+    if not rows:
+        raise PipelineError(
+            ErrorCategory.PRODUCT_NOT_FOUND,
+            f"No local Rate of Spread assets exist for Lebanon day {local_day}",
+        )
+
+    boundary_sets = {
+        resolution: load_boundary_collection(settings, resolution)
+        for resolution in RESOLUTIONS
+    }
     outputs = []
     product = get_product(FireProductKey.RISICOLEBANON_AGGR)
-    for day_key, day_rows in grouped.items():
-        if local_day and day_key != local_day:
-            continue
-        if len(day_rows) < product.aggregation.minimum_slices:
-            continue
-        arrays = []
-        profile = None
-        for row in day_rows:
-            path = Path(row["uri"].removeprefix("file://"))
-            register_path = str(path)
-            if not path.is_file():
-                raise PipelineError(
-                    ErrorCategory.CORRUPT_FILE,
-                    f"Cataloged local FLI input does not exist: {register_path}",
+    output_root = (
+        settings.data_root
+        / "derived"
+        / "risicolebanon-aggr"
+        / model_run_time.strftime("%Y%m%dT%H%M%SZ")
+    )
+    for row in rows:
+        path = Path(row["uri"].removeprefix("file://"))
+        if not path.is_file():
+            raise PipelineError(
+                ErrorCategory.CORRUPT_FILE,
+                f"Cataloged local Rate of Spread input does not exist: {path}",
+            )
+        with rasterio.open(path) as source:
+            profile = source.profile.copy()
+            values = source.read(1).astype("float32")
+            if source.nodata is not None:
+                values[np.isclose(values, source.nodata)] = np.nan
+
+        for resolution, boundaries in boundary_sets.items():
+            aggregates = aggregate_rate_of_spread_statistics(
+                values,
+                profile=profile,
+                boundaries=boundaries,
+            )
+            for statistic_code, zonal in aggregates.items():
+                variable_key = aggregate_variable_key(resolution, statistic_code)
+                asset = publish_computed_raster(
+                    data=zonal.raster,
+                    profile=profile,
+                    definition=aggregate_definition(resolution, statistic_code),
+                    variable_key=variable_key,
+                    valid_time=row["time"],
+                    output_directory=output_root / variable_key.lower(),
+                    settings=settings,
+                    processing_version=product.processing_version,
+                    model_run_time=model_run_time,
                 )
-            with rasterio.open(path) as source:
-                if profile is None:
-                    profile = source.profile.copy()
-                elif (
-                    source.crs != profile["crs"]
-                    or source.transform != profile["transform"]
-                    or source.width != profile["width"]
-                    or source.height != profile["height"]
-                ):
-                    raise PipelineError(
-                        ErrorCategory.OUTPUT_VALIDATION_FAILED,
-                        "Local FLI grids differ within one aggregation day",
-                    )
-                values = source.read(1).astype("float32")
-                if source.nodata is not None:
-                    values[np.isclose(values, source.nodata)] = np.nan
-                arrays.append(values)
-        aggregate, statistics = daily_persistence(
-            np.stack(arrays),
-            percentile=product.aggregation.percentile,
-            tail="upper",
-        )
-        valid_time = max(row["time"] for row in day_rows)
-        asset = publish_computed_raster(
-            data=aggregate,
-            profile=profile,
-            definition=PERSISTENCE_DEFINITIONS["I"],
-            variable_key="I_daily_persistent",
-            valid_time=valid_time,
-            output_directory=(
-                settings.data_root
-                / "derived"
-                / "risicolebanon-aggr"
-                / model_run_time.strftime("%Y%m%dT%H%M%SZ")
-            ),
-            settings=settings,
-            processing_version=product.processing_version,
-            model_run_time=model_run_time,
-        )
-        outputs.append(
-            {
-                "asset": asset,
-                "source_rows": day_rows,
-                "statistics": statistics,
-                "local_day": day_key,
-            }
-        )
-    if not outputs:
-        raise PipelineError(
-            ErrorCategory.MISSING_FORECAST_STEPS,
-            "No local day has enough FLI slices for deterministic aggregation",
-            retryable=True,
-        )
+                outputs.append(
+                    {
+                        "asset": asset,
+                        "source_row": row,
+                        "boundaries": boundaries,
+                        "statistics": zonal.metadata(),
+                        "local_day": row["time"].astimezone(zone).date().isoformat(),
+                    }
+                )
     return outputs
 
 
@@ -330,22 +174,33 @@ def aggregate_risicolebanon(
         metadata={"local_day": local_day, "timezone": "Asia/Beirut"},
     )
     try:
-        outputs = _aggregate_local_day(
+        outputs = _aggregate_local_rate_of_spread(
             settings,
             model_run_time=model_run_time,
             local_day=local_day,
         )
+        registered_boundaries: set[str] = set()
         checks = []
         for output in outputs:
             asset = output["asset"]
-            for row in output["source_rows"]:
+            row = output["source_row"]
+            register_input(
+                run,
+                role=f"local_rate_of_spread_{row['time'].isoformat()}",
+                source_uri=row["uri"],
+                source_time=row["time"],
+                checksum=row["checksum"],
+            )
+            boundaries = output["boundaries"]
+            if boundaries.resolution not in registered_boundaries:
                 register_input(
                     run,
-                    role="local_fli_slice",
-                    source_uri=row["uri"],
-                    source_time=row["time"],
-                    checksum=row["checksum"],
+                    role=f"{boundaries.resolution.lower()}_boundaries",
+                    source_uri=f"file://{boundaries.cache_path.as_posix()}",
+                    checksum=boundaries.checksum,
+                    metadata={"upstream_url": boundaries.source_url},
                 )
+                registered_boundaries.add(boundaries.resolution)
             register_catalog_output(
                 run,
                 dataset_id=asset.dataset_id,
@@ -354,12 +209,12 @@ def aggregate_risicolebanon(
                 uri=f"file://{asset.cog_path.as_posix()}",
                 metadata={
                     "local_day": output["local_day"],
-                    "statistics": output["statistics"].__dict__,
+                    "statistics": output["statistics"],
                 },
             )
             checks.append(
                 {
-                    **output["statistics"].__dict__,
+                    **output["statistics"],
                     "valid_time": asset.valid_time.isoformat(),
                     "status": "green",
                 }
@@ -368,18 +223,23 @@ def aggregate_risicolebanon(
             run,
             status="complete",
             output_count=len(outputs),
-            quality_status="green",
+            quality_status="yellow",
             quality_checks=checks,
         )
         return {
             "status": "complete",
             "product_run_id": str(run.id),
-            "quality_status": "green",
+            "quality_status": "yellow",
+            "quality_note": (
+                "Technically validated local output; scientific equivalence to the "
+                "CIMA product remains subject to independent numerical validation."
+            ),
             "published": [
                 {
                     "valid_time": item["asset"].valid_time.isoformat(),
                     "cog_path": str(item["asset"].cog_path),
-                    "statistics": item["statistics"].__dict__,
+                    "variable_key": item["asset"].variable_key,
+                    "statistics": item["statistics"],
                 }
                 for item in outputs
             ],
@@ -413,6 +273,17 @@ def execute_risicolebanon(
             "profile": settings.risico_profile,
         },
     )
+    ppf_run = start_product_run(
+        FireProductKey.RISICOLEBANON_LOCAL_PPF,
+        model_run_time,
+        execution_mode=execution_mode,
+        metadata={
+            "engine_repository": settings.risico_repository_url,
+            "engine_release": settings.risico_release,
+            "engine_commit": settings.risico_commit,
+            "profile": settings.risico_profile,
+        },
+    )
     try:
         manifest = Path(manifest_path).resolve()
         data_root = settings.data_root.resolve()
@@ -427,7 +298,29 @@ def execute_risicolebanon(
             source_uri=f"file://{manifest.as_posix()}",
             source_time=model_run_time,
         )
+        register_input(
+            ppf_run,
+            role="normalized_weather_manifest",
+            source_uri=f"file://{manifest.as_posix()}",
+            source_time=model_run_time,
+        )
         result = executor(model_run_time.isoformat(), str(manifest))
+        ppf_metadata = result.get("ppf") or {}
+        ppf_source = str(ppf_metadata.get("source") or "generated://unknown")
+        register_input(
+            run,
+            role="seasonal_ppf",
+            source_uri=ppf_source,
+            checksum=ppf_metadata.get("checksum"),
+            metadata=ppf_metadata,
+        )
+        register_input(
+            ppf_run,
+            role="seasonal_ppf",
+            source_uri=ppf_source,
+            checksum=ppf_metadata.get("checksum"),
+            metadata=ppf_metadata,
+        )
         product = get_product(FireProductKey.RISICOLEBANON)
         dataset = db.fetch_one(
             "SELECT id FROM datasets WHERE name = %(name)s",
@@ -435,7 +328,11 @@ def execute_risicolebanon(
         )
         outputs = []
         if dataset:
-            rows = _local_fli_rows(model_run_time)
+            rows = _local_asset_rows(
+                model_run_time,
+                dataset_name=product.dataset_name,
+                variable_key=product.variable_key,
+            )
             for row in rows:
                 register_catalog_output(
                     run,
@@ -445,14 +342,50 @@ def execute_risicolebanon(
                     uri=row["uri"],
                 )
                 outputs.append(row)
-        quality = "green" if outputs else "red"
+        ppf_product = get_product(FireProductKey.RISICOLEBANON_LOCAL_PPF)
+        ppf_dataset = db.fetch_one(
+            "SELECT id FROM datasets WHERE name = %(name)s",
+            {"name": ppf_product.dataset_name},
+        )
+        ppf_outputs = []
+        if ppf_dataset:
+            rows = _local_asset_rows(
+                model_run_time,
+                dataset_name=ppf_product.dataset_name,
+                variable_key=ppf_product.variable_key,
+            )
+            for row in rows:
+                register_catalog_output(
+                    ppf_run,
+                    dataset_id=str(ppf_dataset["id"]),
+                    variable_key=ppf_product.variable_key,
+                    valid_time=row["time"],
+                    uri=row["uri"],
+                )
+                ppf_outputs.append(row)
+        profile_name = settings.risico_profile.lower()
+        experimental_profile = "experimental" in profile_name or "public_reference_fitted" in profile_name
+        quality = (
+            "red"
+            if not outputs or experimental_profile
+            else "yellow"
+        )
         checks = [
             {
-                "name": "local_fli_outputs",
-                "status": quality,
+                "name": "local_rate_of_spread_outputs",
+                "status": "green" if outputs else "red",
                 "count": len(outputs),
                 "engine_commit": settings.risico_commit,
-            }
+            },
+            {
+                "name": "local_scientific_calibration",
+                "status": (
+                    "red"
+                    if experimental_profile
+                    else "yellow"
+                ),
+                "profile": settings.risico_profile,
+            },
         ]
         finish_product_run(
             run,
@@ -460,10 +393,43 @@ def execute_risicolebanon(
             output_count=len(outputs),
             quality_status=quality,
             quality_checks=checks,
+            metadata={
+                "ppf": ppf_metadata,
+                "scientific_equivalence": (
+                    "experimental_proxy_not_cima_equivalent"
+                    if experimental_profile
+                    else "requires_external_validation"
+                ),
+            },
+        )
+        finish_product_run(
+            ppf_run,
+            status="complete" if ppf_outputs else "failed",
+            output_count=len(ppf_outputs),
+            quality_status="red",
+            quality_checks=[
+                {
+                    "name": "local_ppf_adjusted_fireline_intensity_outputs",
+                    "status": "green" if ppf_outputs else "red",
+                    "count": len(ppf_outputs),
+                    "engine_commit": settings.risico_commit,
+                },
+                {
+                    "name": "local_ppf_scientific_calibration",
+                    "status": "red",
+                    "profile": settings.risico_profile,
+                    "reason": "requires authoritative external calibration",
+                },
+            ],
+            metadata={
+                "ppf": ppf_metadata,
+                "scientific_equivalence": "proxy_not_cima_equivalent",
+            },
         )
         return {
             **result,
             "product_run_id": str(run.id),
+            "ppf_product_run_id": str(ppf_run.id),
             "quality_status": quality,
         }
     except Exception as exc:
@@ -473,4 +439,5 @@ def execute_risicolebanon(
             else ErrorCategory.MODEL_EXECUTION_FAILED.value
         )
         fail_product_run(run, exc, category=category)
+        fail_product_run(ppf_run, exc, category=category)
         raise

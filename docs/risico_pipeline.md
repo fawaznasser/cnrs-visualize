@@ -89,6 +89,61 @@ Important values:
 - `RISICO_VEGETATION_PATH` for the nine-field vegetation table
 - `RISICO_FUEL_MAPPING_PATH` for the WorldCover-to-RISICO crosswalk
 - `RISICO_PROFILE=research_unvalidated` to label every local output clearly
+- `RISICO_WARM_STATE_MODE=cold_start` keeps each model cycle deterministic and
+  isolated. `forecast_chain_experimental` may be used only for offline
+  validation; it must not be published unless every exact paired CIMA frame
+  reduces RMSE and improves fire-intensity class agreement.
+
+### Fuel-moisture initialization
+
+The engine supports persisted dead-fuel moisture state, but a state generated
+from an earlier forecast is not equivalent to an analysis state generated from
+observed meteorology. Five exact CIMA/local comparisons across two model runs
+showed that forecast chaining increased RMSE in every frame. Production
+therefore uses an isolated cold start until an observation-driven spin-up
+pipeline is available. The loader remains fixed and tested for that future
+analysis-state workflow.
+
+Before publishing any initialization change, replay it without publication and
+run:
+
+```bash
+python scripts/evaluate_risico_lead_calibration.py \
+  --native-root /data/processed/risico
+```
+
+The evaluator rejects the candidate unless every exact CIMA/local pair reduces
+RMSE and improves operational fire-intensity class agreement.
+
+### Weather-grid sampling validation
+
+Weather interpolation is an explicit, versioned model choice. Production keeps
+the engine's nearest-cell sampling because a controlled bilinear-at-cell replay
+was rejected against five exact numerical CIMA/local pairs across the
+2026-07-21 and 2026-07-28 model runs. Bilinear sampling improved RMSE on three
+frames and class agreement on two, but degraded both metrics on the two
+coarse-weather frames. It must therefore remain experimental.
+
+Experiments run below `/data/processed/risico-experiments/weather-sampling` and
+write `experiment-manifest.json` with engine, input, configuration, and output
+checksums. They never overwrite canonical NetCDF outputs or published COGs.
+
+```powershell
+docker compose -f infra/docker-compose.yml run --rm --no-deps worker `
+  python scripts/run_risico_weather_sampling_experiment.py `
+  --run-key 20260728T000000Z --spatial-mode bilinear --replace
+
+docker compose -f infra/docker-compose.yml run --rm --no-deps worker `
+  python scripts/evaluate_risico_lead_calibration.py `
+  --native-root /data/processed/risico-experiments/weather-sampling/bilinear `
+  --candidate-name cell_bilinear_weather `
+  --output /data/processed/risico-experiments/weather-sampling/bilinear/acceptance-report.json
+```
+
+The bilinear reader preserves NoData when any required neighbour is missing;
+it does not invent weather values across source gaps. Full-grid interpolation
+to the 10 m fuel grid is intentionally avoided because it is memory-heavy and
+adds no scientific information beyond cell-level sampling.
 
 `config/fuel_mapping.yaml` remains the strict, unmapped production template.
 `config/risico/fuel_mapping_worldcover_research.yaml` is a separate research profile.
@@ -194,10 +249,12 @@ publish local evaluation forecasts, but all resulting datasets carry the
 RISICO World, or DEWETRA warnings. Replace the research crosswalk with a locally
 validated fuel map before using outputs for public alerts.
 
-Each successful run publishes four independent COG time series to the normal catalog:
-dead fine fuel moisture, potential rate of spread, potential fireline intensity, and
-meteorological fire danger. They appear under the dashboard Fire section and can be
-shown or hidden separately.
+Each successful run publishes independent COG time series to the normal catalog.
+The native `V` rate-of-spread output is the visible `RISICOLEBANON` product and
+uses the DEWETRA classes `0, 42, 89, 166, 293, 395, 500 m/h`. Dead fine fuel
+moisture, potential fireline intensity, PPF intermediates, wind/topography, and
+meteorological danger remain versioned model outputs rather than additional
+top-level fire cards.
 
 ### Lebanon LRI fuel and combustibility maps
 
@@ -238,6 +295,34 @@ The operational cycle publishes four independently branded CNRS research product
 Calibration is versioned in `config/risico/cnrs_fire_calibration_research.yaml`. The ADM1 source is the pinned geoBoundaries Lebanon release and is cached under `/data/raw/boundaries`.
 
 These products are not replicas of the proprietary DEWETRA configurations and must not be represented as official CIMA, DEWETRA, RISICO World, or civil-protection warnings. Their metadata remains `research_unvalidated` until thresholds and fuel mappings are validated against Lebanese field observations and historical fire perimeters.
+
+## Local RISICOLEBANON aggregate product
+
+`RISICOLEBANON_AGGR` is computed locally from each valid-time `V` Rate of
+Spread raster produced by the pinned `risico-2023` engine. It does not ingest
+CIMA aggregate values. The processing chain calculates four spatial statistics
+for every administrative level:
+
+| Statistic | Variable suffix |
+| --- | --- |
+| Mean Rate of Spread | `MEAN_V` |
+| 50th percentile Rate of Spread | `P50_MEAN_V` |
+| 75th percentile Rate of Spread | `P75_MEAN_V` |
+| 90th percentile Rate of Spread | `P90_MEAN_V` |
+
+The supported resolutions are Mohafaza, Caza, and Cadast. Their boundaries come
+from the public Lebanon Atlas administrative boundary service configured by
+`CNRS_ADM1_GEOJSON_URL`, `CNRS_ADM2_GEOJSON_URL`, and
+`CNRS_ADM3_GEOJSON_URL`. Exact boundary files and checksums are registered as
+run inputs, and all 12 statistic/resolution combinations are published as COGs
+for every forecast valid time.
+
+This is spatial aggregation, not temporal accumulation: selecting P75 at Caza
+resolution computes the 75th percentile of local model cells inside each Caza
+independently at that forecast frame. The dashboard selectors switch between
+real catalog variables. Technical validation checks coverage and output ranges;
+scientific status remains yellow until comparison against authoritative
+numerical reference rasters and Lebanese fire observations is complete.
 # Lebanon fuel-map workflow
 
 The local RISICO chain keeps the authoritative CIMA product separate from the

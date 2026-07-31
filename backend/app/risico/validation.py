@@ -24,8 +24,13 @@ REQUIRED_PRODUCTS = {
     "RISICO Local Dead Fine Fuel Moisture": ("dffm", 0.0, 100.0),
     "RISICO Local Meteorological Fire Danger": ("meteoIndex2", 0.0, 100.0),
     "RISICO Local Potential Fireline Intensity": ("I", 0.0, None),
-    "RISICO Local Potential Rate of Spread": ("V", 0.0, None),
+    "RISICOLEBANON": ("V", 0.0, None),
+    "RISICO Local PPF-Adjusted Rate of Spread": ("VPPF", 0.0, None),
+    "RISICO LIBANO": ("IPPF", 0.0, None),
+    "RISICOLEBANON Local PPF Reconstruction": ("IPPF", 0.0, None),
     "RISICO Local Wind-Topography Effect": ("W", 0.0, 7.0),
+    "RISICO LIBANO AGGR": ("GEN-PERC75-V", 0.0, None),
+    "RISICOLEBANON_AGGR": ("MOHAFAZA__P75_MEAN_V", 0.0, None),
     "RISICO Lebanon Daily Persistent DFMC": ("dffm_daily_persistent", 0.0, 100.0),
     "RISICO Lebanon Daily Persistent FLI": ("I_daily_persistent", 0.0, None),
     "RISICO Lebanon Daily Persistent ROS": ("V_daily_persistent", 0.0, None),
@@ -35,6 +40,12 @@ REQUIRED_PRODUCTS = {
         7.0,
     ),
 }
+
+
+def _is_local_model_grid(product: str) -> bool:
+    return product == "RISICOLEBANON" or product.startswith(
+        ("RISICO Local", "RISICOLEBANON Local")
+    )
 
 
 def _check(name: str, status: str, message: str, **details: Any) -> dict:
@@ -61,6 +72,47 @@ def _overall_status(checks: list[dict]) -> str:
     if statuses == {"grey"}:
         return "grey"
     return "green"
+
+
+def _grid_signature(source: rasterio.io.DatasetReader) -> tuple:
+    return (
+        source.width,
+        source.height,
+        tuple(round(value, 10) for value in source.transform[:6]),
+    )
+
+
+def _timeline_failures(
+    by_product: dict[str, list[dict]],
+    *,
+    expected_interval_hours: int = 3,
+) -> list[dict]:
+    failures = []
+    for product, product_assets in by_product.items():
+        if not _is_local_model_grid(product):
+            continue
+        by_run: dict[datetime, set[datetime]] = defaultdict(set)
+        for asset in product_assets:
+            model_run_time = asset.get("model_run_time")
+            if model_run_time is not None:
+                by_run[model_run_time].add(asset["time"])
+        for model_run_time, run_times in sorted(by_run.items()):
+            times = sorted(run_times)
+            gaps = [
+                int((later - earlier).total_seconds() // 3600)
+                for earlier, later in zip(times, times[1:])
+                if int((later - earlier).total_seconds() // 3600)
+                != expected_interval_hours
+            ]
+            if gaps:
+                failures.append(
+                    {
+                        "product": product,
+                        "model_run_time": model_run_time.isoformat(),
+                        "unexpected_gap_hours": gaps[:20],
+                    }
+                )
+    return failures
 
 
 def _sample_fireline(asset: dict, longitude: float, latitude: float) -> float | None:
@@ -186,7 +238,8 @@ def _sample_archived_fireline(
 def validate_risico_products(*, minimum_detections: int = 30, persist: bool = True) -> dict:
     assets = db.fetch_all(
         """
-        SELECT d.name AS dataset_name, a.variable_key, a.time, a.uri, a.checksum
+        SELECT d.name AS dataset_name, a.variable_key, a.time, a.uri, a.checksum,
+               a.model_run_time
         FROM dataset_assets a
         JOIN datasets d ON d.id = a.dataset_id
         WHERE d.name ILIKE 'RISICO%%'
@@ -203,7 +256,7 @@ def validate_risico_products(*, minimum_detections: int = 30, persist: bool = Tr
         _check(
             "required_products",
             "red" if missing_products else "green",
-            "All nine RISICO products are published" if not missing_products else "Required RISICO products are missing",
+            "All required RISICO products are published" if not missing_products else "Required RISICO products are missing",
             missing=missing_products,
             published=len(set(by_product) & set(REQUIRED_PRODUCTS)),
             required=len(REQUIRED_PRODUCTS),
@@ -213,7 +266,7 @@ def validate_risico_products(*, minimum_detections: int = 30, persist: bool = Tr
     corrupt: list[str] = []
     checksum_failures: list[str] = []
     range_failures: list[dict] = []
-    grid_by_time: dict[datetime, set[tuple]] = defaultdict(set)
+    grid_by_run_and_time: dict[tuple[datetime, datetime], set[tuple]] = defaultdict(set)
     valid_assets = 0
     for product, product_assets in by_product.items():
         definition = REQUIRED_PRODUCTS.get(product)
@@ -246,14 +299,12 @@ def validate_risico_products(*, minimum_detections: int = 30, persist: bool = Tr
                                 "expected": [minimum, maximum],
                             }
                         )
-                    if product.startswith("RISICO Local"):
-                        grid_by_time[asset["time"]].add(
-                            (
-                                source.width,
-                                source.height,
-                                tuple(round(value, 10) for value in source.transform[:6]),
-                            )
-                        )
+                    if _is_local_model_grid(product):
+                        model_run_time = asset.get("model_run_time")
+                        if model_run_time is not None:
+                            grid_by_run_and_time[
+                                (model_run_time, asset["time"])
+                            ].add(_grid_signature(source))
                 if asset["variable_key"] != variable_key:
                     raise ValueError(
                         f"variable key {asset['variable_key']} does not match {variable_key}"
@@ -290,28 +341,29 @@ def validate_risico_products(*, minimum_detections: int = 30, persist: bool = Tr
         )
     )
 
-    misaligned_times = [time.isoformat() for time, grids in grid_by_time.items() if len(grids) > 1]
+    misaligned_frames = [
+        {
+            "model_run_time": model_run_time.isoformat(),
+            "valid_time": valid_time.isoformat(),
+            "grid_count": len(grids),
+        }
+        for (model_run_time, valid_time), grids in grid_by_run_and_time.items()
+        if len(grids) > 1
+    ]
     checks.append(
         _check(
             "cross_product_grid_alignment",
-            "red" if misaligned_times else "green",
-            "All local products share one grid at each valid time" if not misaligned_times else "Local products use different grids at the same valid time",
-            misaligned_timestamps=misaligned_times[:20],
+            "red" if misaligned_frames else "green",
+            (
+                "All local products share one grid within each model run"
+                if not misaligned_frames
+                else "Local products use different grids within the same model run"
+            ),
+            misaligned_frames=misaligned_frames[:20],
         )
     )
 
-    timeline_failures = []
-    for product, product_assets in by_product.items():
-        if not product.startswith("RISICO Local"):
-            continue
-        times = sorted({asset["time"] for asset in product_assets})
-        gaps = [
-            int((later - earlier).total_seconds() // 3600)
-            for earlier, later in zip(times, times[1:])
-            if int((later - earlier).total_seconds() // 3600) != 3
-        ]
-        if gaps:
-            timeline_failures.append({"product": product, "unexpected_gap_hours": gaps[:20]})
+    timeline_failures = _timeline_failures(by_product)
     checks.append(
         _check(
             "three_hour_timeline",
@@ -436,8 +488,10 @@ def validate_risico_products(*, minimum_detections: int = 30, persist: bool = Tr
             required_evidence=[
                 "historical fire perimeters or incident locations",
                 "local fuel-model survey",
+                "reviewed summer/winter PPF coefficients in engine cell order",
                 "station weather comparison",
                 "seasonal hindcast covering fire and non-fire days",
+                "numeric IPPF and GEN-PERC75-V parity rasters from the same CIMA run",
             ],
         )
     )

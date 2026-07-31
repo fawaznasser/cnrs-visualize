@@ -386,6 +386,51 @@ function parseStyle(style: any) {
   return style;
 }
 
+const RISICO_AGGR_STATISTICS = [
+  { code: "MEAN_V", label: "Mean Rate of Spread" },
+  { code: "P50_MEAN_V", label: "50th Perc Mean Rate of Spread" },
+  { code: "P75_MEAN_V", label: "75th Perc Mean Rate of Spread" },
+  { code: "P90_MEAN_V", label: "90th Perc Mean Rate of Spread" },
+];
+
+const RISICO_AGGR_RESOLUTIONS = ["Mohafaza", "Caza", "Cadast"];
+
+function aggregateVariableMetadata(variable: Variable | undefined) {
+  const style = parseStyle(variable?.style_default);
+  const keyParts = variable?.variable_key?.split("__") || [];
+  const sourceVariable = style.statistic_code || style.source_variable || keyParts[1] || "";
+  const spatialResolution =
+    style.spatial_resolution ||
+    RISICO_AGGR_RESOLUTIONS.find(
+      (resolution) => resolution.toUpperCase() === keyParts[0]
+    ) ||
+    "";
+  return {
+    sourceVariable,
+    spatialResolution,
+    statistic:
+      style.statistic ||
+      RISICO_AGGR_STATISTICS.find((item) => item.code === sourceVariable)?.label ||
+      variable?.display_name ||
+      "",
+    isDefault: Boolean(style.aggregate_default),
+  };
+}
+
+function preferredDatasetVariable(dataset: Dataset | undefined) {
+  const variables = dataset?.variables || [];
+  if (dataset?.name !== "RISICOLEBANON_AGGR") return variables[0];
+  return (
+    variables.find((variable) => aggregateVariableMetadata(variable).isDefault) ||
+    variables.find(
+      (variable) =>
+        aggregateVariableMetadata(variable).sourceVariable === "P75_MEAN_V" &&
+        aggregateVariableMetadata(variable).spatialResolution === "Mohafaza"
+    ) ||
+    variables[0]
+  );
+}
+
 function formatInLebanonTime(value: string | null | undefined, emptyValue: string) {
   if (!value) return emptyValue;
   try {
@@ -435,20 +480,36 @@ function risicoAuthority(
   product: ProductDefinition | undefined
 ): { kind: "authoritative" | "research"; label: string; detail: string } | null {
   if (!dataset?.name.toLowerCase().includes("risico")) return null;
-  if (dataset.name === "RISICO Lebanon Operational Fireline Intensity - PPF") {
+  if (dataset.name === "RISICO LIBANO") {
     return {
       kind: "authoritative",
-      label: "Authoritative · CIMA DDS",
+      label: "Authoritative · CIMA RISICO",
       detail:
-        "Authoritative RISICOLIBANO IPPF numeric coverage from CIMA DDS. Use this product for DEWETRA-equivalent fireline intensity.",
+        "Numeric RISICOLIBANO IPPF coverage ingested directly from the public CIMA DDS WCS. Provider values, grid coverage and categorical portrayal are preserved.",
     };
   }
   if (dataset.name === "RISICO LIBANO AGGR") {
     return {
-      kind: "research",
-      label: "Independent · CIMA-derived",
+      kind: "authoritative",
+      label: "Authoritative · CIMA RISICO",
       detail:
-        "Independent daily persistence aggregate computed from authoritative CIMA IPPF slices. It is not the restricted myDEWETRA aggregate layer.",
+        "Provider GEN-PERC75-V values are ingested from the CIMA DDS WFS at Mohafaza resolution and rasterized without interpolation.",
+    };
+  }
+  if (dataset.name === "RISICOLEBANON") {
+    return {
+      kind: "research",
+      label: "Local model · RISICO-2023",
+      detail:
+        "Rate of Spread (V) generated locally by the pinned RISICO-2023 engine from versioned Lebanon fuel, terrain and forecast-weather inputs. External parity validation is still required.",
+    };
+  }
+  if (dataset.name === "RISICOLEBANON CIMA Reference Fireline Intensity") {
+    return {
+      kind: "authoritative",
+      label: "Validation reference · CIMA RISICO",
+      detail:
+        "External CIMA fireline-intensity coverage retained for numerical comparison. It is not the local RISICOLEBANON Rate of Spread product.",
     };
   }
   return {
@@ -457,6 +518,15 @@ function risicoAuthority(
     detail:
       "Local research reconstruction. Its fuel map, weather forcing and model state differ from the operational CIMA chain, so its values are not expected to reproduce DEWETRA.",
   };
+}
+
+function fireProductQuality(
+  dataset: Dataset | undefined,
+  product: FireProductOperational
+): "green" | "yellow" | "red" | "grey" {
+  if (dataset?.name === "RISICOLEBANON Local PPF Reconstruction") return "red";
+  if (dataset?.name === "RISICOLEBANON") return "yellow";
+  return product.latest_run?.quality_status || "grey";
 }
 
 function sourceStatusLabel(dataset: Dataset | undefined, variable: Variable | undefined, isActive: boolean) {
@@ -497,11 +567,8 @@ function displayDatasetName(dataset: Dataset | undefined) {
   if (dataset.name === "GSMaP Precipitation") {
     return "GSMaP 24h Accumulation";
   }
-  if (dataset.name === "RISICO Lebanon Operational Fireline Intensity - PPF") {
-    return "RISICO LIBANO";
-  }
-  if (dataset.name === "RISICO Local Potential Fireline Intensity") {
-    return "RISICOLEBANON";
+  if (dataset.name === "RISICOLEBANON Local PPF Reconstruction") {
+    return "RISICOLEBANON LOCAL";
   }
   if (dataset.name === "RISICO Lebanon Daily Persistent FLI") {
     return "RISICOLEBANON_AGGR (2024)";
@@ -687,6 +754,11 @@ function effectiveRasterStyle(
 
 function formatTime(value: string | null) {
   return formatInLebanonTime(value, "static");
+}
+
+function formatSignedLeadHours(value: number | null | undefined) {
+  if (value == null || !Number.isFinite(value)) return "-";
+  return `${value > 0 ? "+" : ""}${value} h`;
 }
 
 function buildTileUrl(uri: string, style: any, cacheBust?: string) {
@@ -912,6 +984,71 @@ function isUnifiedPrecipLegend(style: any) {
   return style?.legendMode === "precipitation-unified";
 }
 
+function isRisicoAggregateLegend(style: any) {
+  return style?.legendMode === "risico-aggr-categorical";
+}
+
+function isRisicoClassifiedLegend(style: any) {
+  return style?.legendMode === "risico-classified";
+}
+
+function rgbaCss(value: unknown) {
+  if (!Array.isArray(value) || value.length < 4) return "transparent";
+  const [red, green, blue, alpha] = value.map(Number);
+  if (![red, green, blue, alpha].every(Number.isFinite)) return "transparent";
+  return `rgba(${red}, ${green}, ${blue}, ${Math.max(0, Math.min(1, alpha / 255))})`;
+}
+
+type RisicoAggregateLegendEntry = {
+  label: string;
+  range: string;
+  color: string;
+};
+
+function risicoAggregateLegendEntries(
+  style: any,
+  selection: RasterSelection
+): RisicoAggregateLegendEntry[] {
+  const labels: string[] = Array.isArray(style?.class_labels)
+    ? style.class_labels.map(String)
+    : [];
+  const breaks = Array.isArray(style?.class_breaks) ? style.class_breaks : [];
+  const colors = Array.isArray(style?.colormap) ? style.colormap : [];
+  const units = displayVariableUnits(selection.dataset, selection.variable);
+  const maximum = Number(style?.rescale?.[1] ?? 1000);
+
+  return labels.map((label, index) => {
+    const lower = Number(breaks[index]);
+    const upper = Number(breaks[index + 1] ?? maximum);
+    const color = rgbaCss(colors[index]?.[1]);
+    const range =
+      label === "NULL"
+        ? "Provider NULL class"
+        : `${lower} to ${upper} ${units}`;
+    return { label, range, color };
+  });
+}
+
+type RisicoClassifiedLegendEntry = {
+  label: string;
+  color: string;
+};
+
+function risicoClassifiedLegendEntries(
+  style: any,
+  selection: RasterSelection
+): RisicoClassifiedLegendEntry[] {
+  const breaks = Array.isArray(style?.class_breaks) ? style.class_breaks : [];
+  const labels = Array.isArray(style?.class_labels) ? style.class_labels : [];
+  const colors = Array.isArray(style?.colormap) ? style.colormap : [];
+  const units = displayVariableUnits(selection.dataset, selection.variable);
+
+  return breaks.map((value: number | string, index: number) => ({
+    label: String(labels[index] ?? `${value} ${units}`),
+    color: rgbaCss(colors[index]?.[1]),
+  }));
+}
+
 function toExactLegendGradient(colorMap: TitilerColorMap | null | undefined) {
   if (!colorMap || typeof colorMap !== "object") return null;
   const entries = Object.entries(colorMap)
@@ -1074,7 +1211,13 @@ function legendSubtitle(selection: RasterSelection | null, style: any, cumulativ
     }
     return base;
   }
-  if (style?.legendMode === "risico-classified") {
+  if (
+    style?.legendMode === "risico-classified" ||
+    style?.legendMode === "risico-aggr-categorical"
+  ) {
+    if (typeof style?.legend_subtitle === "string") {
+      return style.legend_subtitle;
+    }
     return "Shared RISICO classes - non-burnable land is 0; permanent water is transparent";
   }
   return "";
@@ -1546,7 +1689,7 @@ function PreciseRasterCalendar({
         </div>
         <div>
           <span>Forecast lead</span>
-          <strong>{leadHours == null ? "-" : `+${leadHours} h`}</strong>
+          <strong>{formatSignedLeadHours(leadHours)}</strong>
         </div>
       </div>
       <div className="precision-parity-note">
@@ -1739,7 +1882,7 @@ const featuredSources = [
     {
       key: "risico-cima-ippf",
       label: "RISICO LIBANO",
-      match: "RISICO Lebanon Operational Fireline Intensity - PPF",
+      match: "RISICO LIBANO",
     },
     {
       key: "risico-libano-aggr",
@@ -1749,27 +1892,34 @@ const featuredSources = [
     {
       key: "risico-lebanon",
       label: "RISICOLEBANON",
-      match: "RISICO Local Potential Fireline Intensity",
+      match: "RISICOLEBANON",
+    },
+    {
+      key: "risico-lebanon-local-ppf",
+      label: "RISICOLEBANON LOCAL PPF",
+      match: "RISICOLEBANON Local PPF Reconstruction",
     },
     {
       key: "risico-lebanon-aggr-2024",
-      label: "RISICOLEBANON_AGGR (2024)",
-      match: "RISICO Lebanon Daily Persistent FLI",
+      label: "RISICOLEBANON_AGGR",
+      match: "RISICOLEBANON_AGGR",
     },
   ];
 
 const RISICO_FIRE_SUITE_DATASETS = new Set([
-  "RISICO Lebanon Operational Fireline Intensity - PPF",
+  "RISICO LIBANO",
   "RISICO LIBANO AGGR",
-  "RISICO Local Potential Fireline Intensity",
-  "RISICO Lebanon Daily Persistent FLI",
+  "RISICOLEBANON",
+  "RISICOLEBANON Local PPF Reconstruction",
+  "RISICOLEBANON_AGGR",
 ]);
 
 const RISICO_FIRE_SUITE_ORDER = [
-  "RISICO Lebanon Operational Fireline Intensity - PPF",
+  "RISICO LIBANO",
   "RISICO LIBANO AGGR",
-  "RISICO Local Potential Fireline Intensity",
-  "RISICO Lebanon Daily Persistent FLI",
+  "RISICOLEBANON",
+  "RISICOLEBANON Local PPF Reconstruction",
+  "RISICOLEBANON_AGGR",
 ];
 
 const hazardNavigationItems: Array<{
@@ -2303,13 +2453,32 @@ export default function Home() {
   const activeFireProduct = activeRaster
     ? fireProductsByDatasetName[activeRaster.dataset.name]
     : undefined;
+  const activeAggregateSelection = useMemo(() => {
+    if (activeRaster?.dataset.name !== "RISICOLEBANON_AGGR") return null;
+    const variables = activeRaster.dataset.variables || [];
+    const current = aggregateVariableMetadata(activeRaster.variable);
+    const available = variables.map((variable) => ({
+      variable,
+      ...aggregateVariableMetadata(variable),
+    }));
+    return {
+      current,
+      available,
+      statistics: RISICO_AGGR_STATISTICS.filter((statistic) =>
+        available.some((item) => item.sourceVariable === statistic.code)
+      ),
+      resolutions: RISICO_AGGR_RESOLUTIONS.filter((resolution) =>
+        available.some((item) => item.spatialResolution === resolution)
+      ),
+    };
+  }, [activeRaster]);
 
   const featuredDatasetButtons = useMemo(() => {
     const datasetList = Array.isArray(datasets) ? datasets : [];
     return featuredSources.map((source) => {
       const dataset = datasetList.find((item) => item.name === source.match);
       const product = productRegistryByDatasetName[source.match];
-      const variable = dataset?.variables?.[0];
+      const variable = preferredDatasetVariable(dataset);
       const isActive = dataset && variable
         ? dataset.data_type === "vector"
           ? Boolean(
@@ -2332,7 +2501,7 @@ export default function Home() {
     const featuredMatches = new Set(featuredSources.map((source) => source.match));
     const dynamicButtons = (Array.isArray(datasets) ? datasets : []).flatMap((dataset) => {
       if (featuredMatches.has(dataset.name)) return [];
-      const variable = dataset.variables?.[0];
+      const variable = preferredDatasetVariable(dataset);
       if (!variable) return [];
       if (
         datasetHazardNavigationKey(dataset, variable) === "fire" &&
@@ -2452,7 +2621,7 @@ export default function Home() {
     (acc, [category, items]) => {
       const visibleItems = items.filter(
         (dataset) => {
-          const variable = dataset.variables?.[0];
+          const variable = preferredDatasetVariable(dataset);
           const isHiddenFireComponent =
             variable &&
             datasetHazardNavigationKey(dataset, variable) === "fire" &&
@@ -3247,6 +3416,36 @@ export default function Home() {
     });
   }, [pulsePhase, activeVectors, mapReady]);
 
+  const activateRasterVariable = async (
+    dataset: Dataset,
+    variable: Variable,
+    preferredTime?: string | null
+  ) => {
+    const response = await apiFetch(
+      `${API_BASE}/datasets/${dataset.id}/assets?variable_key=${encodeURIComponent(
+        variable.variable_key
+      )}`
+    );
+    const assets = (await response.json()) as Asset[];
+    const constrained = constrainRasterAssets(assets);
+    let selectedIndex = constrained.selectedIndex;
+    if (preferredTime) {
+      const nearest = nearestAssetIndex(
+        constrained.assets,
+        new Date(preferredTime).getTime()
+      );
+      if (nearest >= 0) selectedIndex = nearest;
+    }
+    setActiveRaster({
+      dataset,
+      variable,
+      sourceAssets: assets,
+      assets: constrained.assets,
+      selectedIndex,
+      selectedRunTime: null,
+    });
+  };
+
   const toggleRaster = async (dataset: Dataset, variable: Variable) => {
     if (
       activeRaster &&
@@ -3256,21 +3455,37 @@ export default function Home() {
       setActiveRaster(null);
       return;
     }
-    const response = await apiFetch(
-      `${API_BASE}/datasets/${dataset.id}/assets?variable_key=${encodeURIComponent(
-        variable.variable_key
-      )}`
+    await activateRasterVariable(dataset, variable);
+  };
+
+  const selectAggregateDimension = async (
+    dimension: "statistic" | "resolution",
+    value: string
+  ) => {
+    if (!activeRaster || !activeAggregateSelection) return;
+    const current = activeAggregateSelection.current;
+    const exact = activeAggregateSelection.available.find((item) =>
+      dimension === "statistic"
+        ? item.sourceVariable === value &&
+          item.spatialResolution === current.spatialResolution
+        : item.spatialResolution === value &&
+          item.sourceVariable === current.sourceVariable
     );
-    const assets = (await response.json()) as Asset[];
-    const constrained = constrainRasterAssets(assets);
-    setActiveRaster({
-      dataset,
-      variable,
-      sourceAssets: assets,
-      assets: constrained.assets,
-      selectedIndex: constrained.selectedIndex,
-      selectedRunTime: null,
-    });
+    const fallback = activeAggregateSelection.available.find((item) =>
+      dimension === "statistic"
+        ? item.sourceVariable === value
+        : item.spatialResolution === value
+    );
+    const target = exact || fallback;
+    if (!target || target.variable.variable_key === activeRaster.variable.variable_key) {
+      return;
+    }
+    const preferredTime = activeRaster.assets[activeRaster.selectedIndex]?.time;
+    await activateRasterVariable(
+      activeRaster.dataset,
+      target.variable,
+      preferredTime
+    );
   };
 
   const selectActiveRasterIndex = (index: number) => {
@@ -4035,6 +4250,72 @@ export default function Home() {
                   )}
                 </div>
               </div>
+              {activeAggregateSelection && (
+                <div className="aggregate-dimension-control">
+                  <div className="aggregate-dimension-heading">
+                    <span>Aggregate configuration</span>
+                    <span>Local model output</span>
+                  </div>
+                  <label className="aggregate-dimension-field">
+                    <span>Rate-of-spread statistic</span>
+                    <select
+                      value={activeAggregateSelection.current.sourceVariable}
+                      onChange={(event) =>
+                        void selectAggregateDimension("statistic", event.target.value)
+                      }
+                    >
+                      {RISICO_AGGR_STATISTICS.map((statistic) => {
+                        const available = activeAggregateSelection.available.some(
+                          (item) =>
+                            item.sourceVariable === statistic.code &&
+                            item.spatialResolution ===
+                              activeAggregateSelection.current.spatialResolution
+                        );
+                        return (
+                          <option
+                            key={statistic.code}
+                            value={statistic.code}
+                            disabled={!available}
+                          >
+                            {statistic.label}{available ? "" : " (unavailable)"}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </label>
+                  <label className="aggregate-dimension-field">
+                    <span>Spatial resolution</span>
+                    <select
+                      value={activeAggregateSelection.current.spatialResolution}
+                      onChange={(event) =>
+                        void selectAggregateDimension("resolution", event.target.value)
+                      }
+                    >
+                      {RISICO_AGGR_RESOLUTIONS.map((resolution) => {
+                        const available = activeAggregateSelection.available.some(
+                          (item) =>
+                            item.spatialResolution === resolution &&
+                            item.sourceVariable ===
+                              activeAggregateSelection.current.sourceVariable
+                        );
+                        return (
+                          <option
+                            key={resolution}
+                            value={resolution}
+                            disabled={!available}
+                          >
+                            {resolution}{available ? "" : " (unavailable)"}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </label>
+                  <div className="aggregate-dimension-status">
+                    {activeAggregateSelection.available.length} published combination
+                    {activeAggregateSelection.available.length === 1 ? "" : "s"}
+                  </div>
+                </div>
+              )}
               {activeRaster.assets.length > 1 && (() => {
                 const total = activeRaster.assets.length;
                 const idx = activeRaster.selectedIndex;
@@ -4100,7 +4381,7 @@ export default function Home() {
                       <div className="active-info-text">
                         Model run: {formatTime(activeRaster.assets[idx].model_run_time)}
                         {activeRaster.assets[idx].lead_time_hours != null
-                          ? ` | Lead: +${activeRaster.assets[idx].lead_time_hours} h`
+                          ? ` | Lead: ${formatSignedLeadHours(activeRaster.assets[idx].lead_time_hours)}`
                           : ""}
                       </div>
                     )}
@@ -4184,54 +4465,83 @@ export default function Home() {
                       </div>
                     </div>
                   )}
-                  {activeRasterProduct?.portrayal && (
-                    <div className="active-info-box">
-                      <div className="active-info-title">Product portrayal</div>
+                </div>
+              )}
+              {activeRasterProduct?.portrayal && (
+                <div className="active-info-box">
+                  <div className="active-info-title">Product portrayal</div>
+                  <div className="active-info-text">
+                    {activeRasterProduct.portrayal.layer_type} · {activeRasterProduct.portrayal.legend_type}
+                  </div>
+                  <div className="active-info-text">
+                    Applied automatically from the product definition; {activeRasterProduct.portrayal.interpolation || "native"} interpolation.
+                  </div>
+                  {isRisicoAggregateLegend(rasterStyle) && (
+                    <>
                       <div className="active-info-text">
-                        {activeRasterProduct.portrayal.layer_type} · {activeRasterProduct.portrayal.legend_type}
+                        Variable: {rasterStyle.statistic || "75th percentile mean rate of spread (PPF)"}
                       </div>
                       <div className="active-info-text">
-                        Applied automatically from the product definition; {activeRasterProduct.portrayal.interpolation || "native"} interpolation.
+                        Resolution: {rasterStyle.spatial_resolution || "Mohafaza"} · Classification: CIMA-compatible thresholds
                       </div>
+                    </>
+                  )}
+                </div>
+              )}
+              {(() => {
+                const authority = risicoAuthority(activeRaster.dataset, activeRasterProduct);
+                if (!authority) return null;
+                return (
+                  <div className={`active-info-box active-info-${authority.kind}`}>
+                    <div className="active-info-title">{authority.label}</div>
+                    <div className="active-info-text">{authority.detail}</div>
+                  </div>
+                );
+              })()}
+              {activeFireProduct && (
+                <div className={`active-info-box active-info-${
+                  fireProductQuality(activeRaster.dataset, activeFireProduct) === "green"
+                    ? "authoritative"
+                    : "research"
+                }`}>
+                  <div className="active-info-title">Operational provenance</div>
+                  <div className="active-info-text">
+                    {activeFireProduct.provider} · {activeFireProduct.authority}
+                  </div>
+                  <div className="active-info-text">
+                    Version {activeFireProduct.processing_version} · Quality{" "}
+                    {fireProductQuality(activeRaster.dataset, activeFireProduct).toUpperCase()}
+                  </div>
+                  {activeRaster.dataset.name === "RISICOLEBANON Local PPF Reconstruction" && (
+                    <div className="active-info-text">
+                      Neutral seasonal PPF reconstruction. The rejected static fitted proxy is
+                      disabled; this product is not CIMA-equivalent or validated for operational
+                      warning decisions.
                     </div>
                   )}
-                  {(() => {
-                    const authority = risicoAuthority(activeRaster.dataset, activeRasterProduct);
-                    if (!authority) return null;
-                    return (
-                      <div className={`active-info-box active-info-${authority.kind}`}>
-                        <div className="active-info-title">{authority.label}</div>
-                        <div className="active-info-text">{authority.detail}</div>
-                      </div>
-                    );
-                  })()}
-                  {activeFireProduct && (
-                    <div className={`active-info-box active-info-${
-                      activeFireProduct.latest_run?.quality_status === "green"
-                        ? "authoritative"
-                        : "research"
-                    }`}>
-                      <div className="active-info-title">Operational provenance</div>
-                      <div className="active-info-text">
-                        {activeFireProduct.provider} · {activeFireProduct.authority}
-                      </div>
-                      <div className="active-info-text">
-                        Version {activeFireProduct.processing_version} · Quality{" "}
-                        {(activeFireProduct.latest_run?.quality_status || "grey").toUpperCase()}
-                      </div>
-                      <div className="active-info-text">
+                  <div className="active-info-text">
+                    {activeFireProduct.latest_run ? (
+                      <>
                         Run{" "}
                         {formatInLebanonTime(
-                          activeFireProduct.latest_run?.model_run_time,
+                          activeFireProduct.latest_run.model_run_time,
                           "not recorded"
                         )}{" "}
-                        · {activeFireProduct.latest_run?.output_count || 0} output(s)
-                      </div>
-                      <div className="active-info-text">
-                        Owner cadence: {activeFireProduct.cadence}
-                      </div>
-                    </div>
-                  )}
+                        ·{" "}
+                        {activeFireProduct.latest_run.output_count > 0
+                          ? `${activeFireProduct.latest_run.output_count} tracked output(s)`
+                          : `${activeFireProduct.catalog?.asset_count || 0} catalog forecast frame(s)`}
+                      </>
+                    ) : (
+                      <>
+                        Catalog-only publication · {activeFireProduct.catalog?.asset_count || 0}{" "}
+                        forecast frame(s)
+                      </>
+                    )}
+                  </div>
+                  <div className="active-info-text">
+                    Owner cadence: {activeFireProduct.cadence}
+                  </div>
                 </div>
               )}
               <div className="opacity-control">
@@ -4484,7 +4794,15 @@ export default function Home() {
 
       {initialUiReady && activeRaster && legendOpen && (
         <div
-          className={isUnifiedPrecipLegend(rasterStyle) ? "legend legend-precip-card" : "legend"}
+          className={
+            isUnifiedPrecipLegend(rasterStyle)
+              ? "legend legend-precip-card"
+              : isRisicoAggregateLegend(rasterStyle)
+                ? "legend legend-risico-aggr"
+                : isRisicoClassifiedLegend(rasterStyle)
+                  ? "legend legend-risico-classified"
+                : "legend"
+          }
         >
           <button className="legend-close" title="Hide legend" onClick={() => setLegendOpen(false)}>X</button>
           <div className="legend-title">{legendTitle(activeRaster, rasterStyle)}</div>
@@ -4617,6 +4935,44 @@ export default function Home() {
                 </button>
               </div>
             </>
+          ) : isRisicoAggregateLegend(rasterStyle) ? (
+            <>
+              <div className="legend-risico-aggr-grid">
+                {risicoAggregateLegendEntries(rasterStyle, activeRaster).map((entry) => (
+                  <div className="legend-risico-aggr-row" key={entry.label}>
+                    <span
+                      className="legend-risico-aggr-swatch"
+                      style={{ backgroundColor: entry.color }}
+                    />
+                    <strong>{entry.label}</strong>
+                    <span>{entry.range}</span>
+                  </div>
+                ))}
+              </div>
+              <div className="legend-readme">
+                Provider-defined Mohafaza categories. Values and colors are discrete and are rendered without interpolation.
+              </div>
+            </>
+          ) : isRisicoClassifiedLegend(rasterStyle) ? (
+            <div className="legend-risico-classified-table">
+              <div className="legend-risico-classified-unit">
+                {displayVariableUnits(activeRaster.dataset, activeRaster.variable)}
+              </div>
+              {risicoClassifiedLegendEntries(rasterStyle, activeRaster).map((entry) => (
+                <div
+                  className="legend-risico-classified-row"
+                  key={entry.label}
+                  style={{ backgroundColor: entry.color }}
+                >
+                  {entry.label}
+                </div>
+              ))}
+              <div
+                className="legend-risico-classified-nodata"
+                aria-label="NoData"
+                title="NoData"
+              />
+            </div>
           ) : (
             <>
               <div

@@ -102,10 +102,15 @@ models:
 
 | Dashboard product | Scientific identity | Authority |
 | --- | --- | --- |
-| RISICO LIBANO | CIMA operational IPPF coverage ingested from CIMA services | Authoritative upstream product when retrieved from the approved CIMA endpoint |
-| RISICO LIBANO AGGR | Daily persistence aggregate derived from CIMA IPPF | Derived product, not an independent model |
-| RISICOLEBANON | Locally executed CIMA `risico-2023` engine with local static inputs and ECMWF Open weather | Research reconstruction pending Lebanon calibration |
+| RISICO LIBANO | Authoritative CIMA DDS WCS `RISICOLIBANO_IPPF` numeric coverage | Provider values, mask, run, valid time, and grid are preserved |
+| RISICO LIBANO AGGR | Authoritative CIMA DDS WFS `GEN-PERC75-V` by Mohafaza | Provider features are validated and rasterized categorically |
+| RISICOLEBANON | Local pinned `risico-2023` native `V` rate-of-spread forecast | Reproducible local output; external scientific validation is still required |
 | RISICOLEBANON_AGGR (2024) | Daily persistence aggregate derived from the local run | Derived research product, not an independent model |
+
+The CIMA `RISICOLEBANON_I` coverage is retained separately as
+`RISICOLEBANON CIMA Reference Fireline Intensity` for numerical comparison.
+The visible `RISICOLEBANON` card is the local model and is never labelled as
+authoritative CIMA output.
 
 No implementation should begin for models 2-4 until their names, methods,
 owners, inputs, outputs, licenses, and operational purpose are supplied and
@@ -123,13 +128,18 @@ Already implemented:
   execution, COG publication, quality reports, and parity tooling exist.
 - Native outputs include dead fine fuel moisture, rate of spread, fireline
   intensity, wind/topography contribution, and meteorological index fields.
-- CIMA WCS/WMS product ingestion and local research execution are kept as
-  separate product paths.
+- Local IPPF and VPPF publication, PPF lineage, and Mohafaza P75 aggregation
+  are implemented.
+- CIMA WCS/WFS authoritative ingestion and local execution are separate product
+  paths; a local output cannot replace a provider output.
 
 Production gaps:
 
 - The authoritative Lebanon fuel map, vegetation parameter table, seasonal PPF
   fields, and their versions are unavailable.
+- When no reviewed PPF table is configured, the engine uses an explicit unity
+  PPF and marks the local PPF reconstruction as unvalidated. It is not exposed
+  as `RISICO LIBANO`.
 - The local fuel crosswalk is explicitly `research_unvalidated`; burnable
   classes are currently mapped to medium-susceptibility fuel classes. That
   cannot reproduce an operational low/medium/high susceptibility map.
@@ -140,9 +150,9 @@ Production gaps:
   but it is not evidence that CIMA used the same forcing or preprocessing.
 - The current CNRS weighted fire composite and its breaks are research
   configuration, not part of the published RISICO model.
-- Numeric CIMA reference rasters for the same model run and valid time are
-  missing. A rendered WMS PNG or screenshot is not sufficient for scientific
-  parity.
+- Public CIMA numeric frames are only available for the run/valid combinations
+  advertised by DDS. Private myDEWETRA frames cannot be inferred from a WMS PNG
+  or screenshot.
 - Current portrayal thresholds and colors need a cited owner-approved
   specification. Display similarity does not establish numeric equivalence.
 

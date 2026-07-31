@@ -2,7 +2,7 @@ use std::{collections::HashMap, error::Error, str::FromStr};
 
 use cftime_rs::{calendars::Calendar, utils::get_datetime_and_unit_from_units, parser::Unit};
 use chrono::{DateTime, TimeZone, Utc};
-use itertools::Itertools;
+use itertools::{izip, Itertools};
 use log::{warn, debug};
 use ndarray::Array1;
 use netcdf::{extent::Extents, AttrValue, Variable};
@@ -14,9 +14,24 @@ use serde;
 use std::fs;
 use strum::IntoEnumIterator;
 
-use crate::common::io::models::grid::{Grid, IrregularGrid};
+use crate::common::io::models::grid::{BilinearSample, Grid, IrregularGrid};
 
 use super::prelude::InputHandler;
+
+fn bilinear_value(values: &Array1<f32>, sample: BilinearSample) -> f32 {
+    let neighbours = sample.indexes.map(|index| values[index]);
+    if neighbours
+        .iter()
+        .any(|value| !value.is_finite() || *value == NODATAVAL)
+    {
+        return NODATAVAL;
+    }
+    neighbours
+        .iter()
+        .zip(sample.weights.iter())
+        .map(|(value, weight)| value * weight)
+        .sum()
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VariableEntry {
@@ -46,6 +61,7 @@ pub struct NetCdfInputConfiguration {
     pub time_name: String,
     pub coords_dims: Option<(String, String)>,
     pub time_units: Option<String>,
+    pub spatial_sampling: String,
 }
 
 impl Default for NetCdfInputConfiguration {
@@ -66,6 +82,7 @@ impl Default for NetCdfInputConfiguration {
             time_name: "time".into(),
             coords_dims: None,
             time_units: None,
+            spatial_sampling: "nearest".into(),
         }
     }
 }
@@ -84,6 +101,7 @@ impl<'de> serde::Deserialize<'de> for NetCdfInputConfiguration {
             time_name: String,
             coords_dims: Option<(String, String)>,
             time_units: Option<String>,
+            spatial_sampling: Option<String>,
             variable_map: Vec<VariableMapEntry>,
         }
 
@@ -110,6 +128,9 @@ impl<'de> serde::Deserialize<'de> for NetCdfInputConfiguration {
             time_name: intermediate.time_name,
             coords_dims: intermediate.coords_dims,
             time_units: intermediate.time_units,
+            spatial_sampling: intermediate
+                .spatial_sampling
+                .unwrap_or_else(|| "nearest".into()),
         })
     }
 }
@@ -194,6 +215,7 @@ where
             time_name,
             coords_dims,
             time_units: None,
+            spatial_sampling: "nearest".into(),
         }
     }
 }
@@ -204,6 +226,7 @@ pub struct NetCdfFileInputRecord {
     variables: Vec<InputVariableName>,
     grid: IrregularGrid,
     indexes: Option<Array1<Option<usize>>>,
+    bilinear_samples: Option<Array1<Option<BilinearSample>>>,
 }
 
 /// extract the time from a netcdf file using the given attribute
@@ -381,6 +404,7 @@ fn register_nc_file(
         variables,
         grid,
         indexes: None,
+        bilinear_samples: None,
     };
 
     Ok(Some(record))
@@ -475,13 +499,29 @@ impl InputHandler for NetCdfInputHandler {
                     continue;
                 }
                 Ok(values) => {
-                    let data: Vec<f32> = record
-                        .indexes
-                        .as_ref()
-                        .expect("indexes should be set")
-                        .par_iter()
-                        .map(|index| index.and_then(|idx| Some(values[idx])).unwrap_or(NODATAVAL))
-                        .collect();
+                    let data: Vec<f32> = if self.config.spatial_sampling == "bilinear" {
+                        record
+                            .bilinear_samples
+                            .as_ref()
+                            .expect("bilinear samples should be set")
+                            .par_iter()
+                            .map(|sample| {
+                                sample
+                                    .map(|sample| bilinear_value(&values, sample))
+                                    .unwrap_or(NODATAVAL)
+                            })
+                            .collect()
+                    } else {
+                        record
+                            .indexes
+                            .as_ref()
+                            .expect("indexes should be set")
+                            .par_iter()
+                            .map(|index| {
+                                index.map(|idx| values[idx]).unwrap_or(NODATAVAL)
+                            })
+                            .collect()
+                    };
 
                     let data = Array1::from(data);
                     return Some(data);
@@ -502,10 +542,32 @@ impl InputHandler for NetCdfInputHandler {
     }
 
     fn set_coordinates(&mut self, lats: &[f32], lons: &[f32]) -> Result<(), Box<dyn Error>> {
+        if !matches!(
+            self.config.spatial_sampling.as_str(),
+            "nearest" | "bilinear"
+        ) {
+            return Err(
+                format!(
+                    "Unsupported NetCDF spatial sampling method '{}'",
+                    self.config.spatial_sampling
+                )
+                .into(),
+            );
+        }
         for record in &mut self.records {
             let grid = &mut record.grid;
-            let indexes = grid.indexes(lats, lons);
-            record.indexes = Some(Array1::from(indexes));
+            if self.config.spatial_sampling == "bilinear" {
+                record.bilinear_samples = Some(
+                    izip!(lats, lons)
+                        .map(|(lat, lon)| grid.bilinear_sample(lat, lon))
+                        .collect(),
+                );
+                record.indexes = None;
+            } else {
+                let indexes = grid.indexes(lats, lons);
+                record.indexes = Some(Array1::from(indexes));
+                record.bilinear_samples = None;
+            }
         }
         Ok(())
     }
@@ -518,5 +580,23 @@ impl InputHandler for NetCdfInputHandler {
             info.push_str(&format!("Variables: {:?}\n", record.variables));
         }
         info
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bilinear_sampling_preserves_missing_weather() {
+        let sample = BilinearSample {
+            indexes: [0, 1, 2, 3],
+            weights: [0.25, 0.25, 0.25, 0.25],
+        };
+        let valid = Array1::from(vec![2.0, 4.0, 6.0, 8.0]);
+        assert_eq!(bilinear_value(&valid, sample), 5.0);
+
+        let missing = Array1::from(vec![2.0, NODATAVAL, 6.0, 8.0]);
+        assert_eq!(bilinear_value(&missing, sample), NODATAVAL);
     }
 }
