@@ -20,17 +20,34 @@ from app.risico.firms import FireDetection, cluster_detections
 from app.risico.storage import sha256_file
 
 
-REQUIRED_PRODUCTS = {
+CORE_REQUIRED_PRODUCTS = {
+    "RISICO LIBANO": ("IPPF", 0.0, None),
+    "RISICO LIBANO AGGR": ("GEN-PERC75-V", 0.0, None),
+    "RISICOLEBANON": ("V", 0.0, None),
+    "RISICOLEBANON_AGGR": ("CAZA__P75_MEAN_V", 0.0, None),
+}
+
+CORE_PRODUCT_KEYS = {
+    "risico-libano": "RISICO LIBANO",
+    "risico-libano-aggr": "RISICO LIBANO AGGR",
+    "risicolebanon": "RISICOLEBANON",
+    "risicolebanon-aggr": "RISICOLEBANON_AGGR",
+}
+
+PRODUCT_FRESHNESS_LIMITS_HOURS = {
+    "risico-libano": (36, 72),
+    "risico-libano-aggr": (36, 72),
+    "risicolebanon": (18, 36),
+    "risicolebanon-aggr": (36, 72),
+}
+
+SUPPORTING_PRODUCTS = {
     "RISICO Local Dead Fine Fuel Moisture": ("dffm", 0.0, 100.0),
     "RISICO Local Meteorological Fire Danger": ("meteoIndex2", 0.0, 100.0),
     "RISICO Local Potential Fireline Intensity": ("I", 0.0, None),
-    "RISICOLEBANON": ("V", 0.0, None),
     "RISICO Local PPF-Adjusted Rate of Spread": ("VPPF", 0.0, None),
-    "RISICO LIBANO": ("IPPF", 0.0, None),
     "RISICOLEBANON Local PPF Reconstruction": ("IPPF", 0.0, None),
     "RISICO Local Wind-Topography Effect": ("W", 0.0, 7.0),
-    "RISICO LIBANO AGGR": ("GEN-PERC75-V", 0.0, None),
-    "RISICOLEBANON_AGGR": ("MOHAFAZA__P75_MEAN_V", 0.0, None),
     "RISICO Lebanon Daily Persistent DFMC": ("dffm_daily_persistent", 0.0, 100.0),
     "RISICO Lebanon Daily Persistent FLI": ("I_daily_persistent", 0.0, None),
     "RISICO Lebanon Daily Persistent ROS": ("V_daily_persistent", 0.0, None),
@@ -40,6 +57,50 @@ REQUIRED_PRODUCTS = {
         7.0,
     ),
 }
+
+KNOWN_PRODUCTS = {**CORE_REQUIRED_PRODUCTS, **SUPPORTING_PRODUCTS}
+
+MULTIVARIABLE_CONSTRAINTS = {
+    "RISICOLEBANON": {
+        "dffm": (0.0, 100.0),
+        "DFFM_MEAN": (0.0, 100.0),
+        "DFFM_P50": (0.0, 100.0),
+        "I": (0.0, None),
+        "V": (0.0, None),
+        "V_MEAN": (0.0, None),
+        "V_P50": (0.0, None),
+        "W": (0.0, 7.0),
+    },
+}
+
+
+def _asset_constraint(product: str, variable_key: str) -> tuple[float, float | None] | None:
+    if product in MULTIVARIABLE_CONSTRAINTS:
+        return MULTIVARIABLE_CONSTRAINTS[product].get(variable_key)
+    if product == "RISICOLEBANON_AGGR" and variable_key.endswith(
+        ("__MEAN_V", "__P50_MEAN_V", "__P75_MEAN_V", "__P90_MEAN_V")
+    ):
+        return 0.0, None
+    if product == "RISICO LIBANO AGGR" and variable_key.endswith(
+        "GEN-PERC75-V"
+    ):
+        return 0.0, None
+    definition = KNOWN_PRODUCTS.get(product)
+    if definition is None or variable_key != definition[0]:
+        return None
+    return definition[1], definition[2]
+
+
+def _is_required_variable(product: str, variable_key: str) -> bool:
+    definition = CORE_REQUIRED_PRODUCTS.get(product)
+    if definition is None:
+        return False
+    expected = definition[0]
+    if variable_key == expected:
+        return True
+    return product == "RISICO LIBANO AGGR" and variable_key.endswith(
+        f"__{expected}"
+    )
 
 
 def _is_local_model_grid(product: str) -> bool:
@@ -72,6 +133,81 @@ def _overall_status(checks: list[dict]) -> str:
     if statuses == {"grey"}:
         return "grey"
     return "green"
+
+
+def _core_product_freshness_check(
+    latest_runs: list[dict],
+    *,
+    now: datetime,
+) -> dict:
+    by_key = {row["product_key"]: row for row in latest_runs}
+    products = []
+    overall = "green"
+    for key, title in CORE_PRODUCT_KEYS.items():
+        row = by_key.get(key)
+        source_time = row.get("model_run_time") if row else None
+        if source_time is None:
+            status = "red"
+            age_hours = None
+        else:
+            age_hours = max(0.0, (now - source_time).total_seconds() / 3600.0)
+            yellow_hours, red_hours = PRODUCT_FRESHNESS_LIMITS_HOURS[key]
+            status = (
+                "green"
+                if age_hours <= yellow_hours
+                else "yellow"
+                if age_hours <= red_hours
+                else "red"
+            )
+        if status == "red":
+            overall = "red"
+        elif status == "yellow" and overall == "green":
+            overall = "yellow"
+        products.append(
+            {
+                "product_key": key,
+                "product": title,
+                "status": status,
+                "model_run_time": source_time.isoformat() if source_time else None,
+                "age_hours": round(age_hours, 2) if age_hours is not None else None,
+            }
+        )
+    return _check(
+        "core_product_freshness",
+        overall,
+        "Core products are within their operational freshness windows"
+        if overall == "green"
+        else "One or more core products are stale or unavailable",
+        products=products,
+        basis="model_run_time",
+    )
+
+
+def _local_scientific_configuration_check(settings) -> dict:
+    issues = []
+    if settings.risico_warm_state_mode == "cold_start":
+        issues.append(
+            "dead-fuel moisture state is cold-started instead of carried between cycles"
+        )
+    else:
+        issues.append(
+            "forecast-chain state continuity is experimental and not validated against observations"
+        )
+    if settings.risico_ppf_path is None or not settings.risico_ppf_path.is_file():
+        issues.append("PPF uses neutral unity coefficients")
+    if settings.risico_profile != "operational_validated":
+        issues.append(f"fuel/model profile is {settings.risico_profile!r}")
+    return _check(
+        "local_scientific_configuration",
+        "yellow" if issues else "green",
+        "Local configuration still requires scientific calibration"
+        if issues
+        else "Local configuration is marked operationally validated",
+        issues=issues,
+        warm_state_mode=settings.risico_warm_state_mode,
+        ppf_path=str(settings.risico_ppf_path) if settings.risico_ppf_path else None,
+        profile=settings.risico_profile,
+    )
 
 
 def _grid_signature(source: rasterio.io.DatasetReader) -> tuple:
@@ -236,6 +372,7 @@ def _sample_archived_fireline(
 
 
 def validate_risico_products(*, minimum_detections: int = 30, persist: bool = True) -> dict:
+    settings = get_risico_settings()
     assets = db.fetch_all(
         """
         SELECT d.name AS dataset_name, a.variable_key, a.time, a.uri, a.checksum,
@@ -251,31 +388,63 @@ def validate_risico_products(*, minimum_detections: int = 30, persist: bool = Tr
     for asset in assets:
         by_product[asset["dataset_name"]].append(asset)
 
-    missing_products = sorted(set(REQUIRED_PRODUCTS) - set(by_product))
+    missing_products = sorted(
+        product
+        for product, (variable_key, _, _) in CORE_REQUIRED_PRODUCTS.items()
+        if not any(
+            _is_required_variable(product, asset["variable_key"])
+            for asset in by_product.get(product, [])
+        )
+    )
     checks.append(
         _check(
             "required_products",
             "red" if missing_products else "green",
             "All required RISICO products are published" if not missing_products else "Required RISICO products are missing",
             missing=missing_products,
-            published=len(set(by_product) & set(REQUIRED_PRODUCTS)),
-            required=len(REQUIRED_PRODUCTS),
+            published=len(set(by_product) & set(CORE_REQUIRED_PRODUCTS)),
+            required=len(CORE_REQUIRED_PRODUCTS),
         )
     )
+
+    latest_runs = db.fetch_all(
+        """
+        SELECT DISTINCT ON (product_key)
+               product_key, model_run_time, completed_at, status, quality_status
+        FROM wildfire_product_runs
+        WHERE product_key = ANY(%(product_keys)s)
+          AND status = 'complete'
+        ORDER BY product_key, model_run_time DESC, completed_at DESC
+        """,
+        {"product_keys": list(CORE_PRODUCT_KEYS)},
+    )
+    checks.append(
+        _core_product_freshness_check(
+            latest_runs,
+            now=datetime.now(timezone.utc),
+        )
+    )
+    checks.append(_local_scientific_configuration_check(settings))
 
     corrupt: list[str] = []
     checksum_failures: list[str] = []
     range_failures: list[dict] = []
-    grid_by_run_and_time: dict[tuple[datetime, datetime], set[tuple]] = defaultdict(set)
+    grid_by_run_and_time: dict[
+        tuple[datetime, datetime], dict[tuple, list[str]]
+    ] = defaultdict(lambda: defaultdict(list))
     valid_assets = 0
     for product, product_assets in by_product.items():
-        definition = REQUIRED_PRODUCTS.get(product)
-        if definition is None:
+        if product not in KNOWN_PRODUCTS and product not in MULTIVARIABLE_CONSTRAINTS:
             continue
-        variable_key, minimum, maximum = definition
         for asset in product_assets:
             path = _asset_path(asset["uri"])
             try:
+                constraint = _asset_constraint(product, asset["variable_key"])
+                if constraint is None:
+                    raise ValueError(
+                        f"unexpected variable key {asset['variable_key']} for {product}"
+                    )
+                minimum, maximum = constraint
                 if not path.exists():
                     raise FileNotFoundError(path)
                 if asset["checksum"] and sha256_file(path) != asset["checksum"]:
@@ -302,13 +471,12 @@ def validate_risico_products(*, minimum_detections: int = 30, persist: bool = Tr
                     if _is_local_model_grid(product):
                         model_run_time = asset.get("model_run_time")
                         if model_run_time is not None:
+                            signature = _grid_signature(source)
                             grid_by_run_and_time[
                                 (model_run_time, asset["time"])
-                            ].add(_grid_signature(source))
-                if asset["variable_key"] != variable_key:
-                    raise ValueError(
-                        f"variable key {asset['variable_key']} does not match {variable_key}"
-                    )
+                            ][signature].append(
+                                f"{product}:{asset['variable_key']}"
+                            )
                 valid_assets += 1
             except Exception as exc:  # Report every bad asset instead of aborting QA.
                 corrupt.append(f"{path}: {exc}")
@@ -346,6 +514,13 @@ def validate_risico_products(*, minimum_detections: int = 30, persist: bool = Tr
             "model_run_time": model_run_time.isoformat(),
             "valid_time": valid_time.isoformat(),
             "grid_count": len(grids),
+            "grids": [
+                {
+                    "signature": list(signature),
+                    "assets": sorted(set(labels)),
+                }
+                for signature, labels in sorted(grids.items())
+            ],
         }
         for (model_run_time, valid_time), grids in grid_by_run_and_time.items()
         if len(grids) > 1
@@ -395,7 +570,12 @@ def validate_risico_products(*, minimum_detections: int = 30, persist: bool = Tr
         if boundary.covers(Point(detection["longitude"], detection["latitude"]))
     ]
     incidents = _independent_incidents(lebanon_detections)
-    fireline_assets = by_product.get("RISICO Local Potential Fireline Intensity", [])
+    fireline_assets = [
+        asset
+        for product in ("RISICOLEBANON", "RISICO Local Potential Fireline Intensity")
+        for asset in by_product.get(product, [])
+        if asset["variable_key"] == "I"
+    ]
     sampled = []
     for detection in incidents:
         candidates = [
@@ -415,14 +595,14 @@ def validate_risico_products(*, minimum_detections: int = 30, persist: bool = Tr
                 "fireline_intensity_kw_m": value,
             }
         )
-    observation_status = "green" if len(sampled) >= minimum_detections else "yellow"
+    observation_status = "yellow"
     checks.append(
         _check(
             "independent_fire_observations",
             observation_status,
             (
-                "Minimum independent observation sample reached"
-                if observation_status == "green"
+                "Independent fire samples are available, but case-only sampling is not a skill score"
+                if len(sampled) >= minimum_detections
                 else "Insufficient independent fire detections for a defensible skill score"
             ),
             available_detections=len(detections),

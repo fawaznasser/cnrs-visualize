@@ -692,6 +692,7 @@ def prepare_official_weather(
             "relative_humidity_2m",
             "u_wind_10m",
             "v_wind_10m",
+            "total_precipitation",
         }
         missing = sorted(required - set(dataset.variables))
         if missing:
@@ -699,9 +700,6 @@ def prepare_official_weather(
                 ErrorCategory.MISSING_FORECAST_STEPS,
                 "Official RISICO NetCDF is missing: " + ", ".join(missing),
             )
-        if "total_precipitation" not in dataset:
-            dataset["total_precipitation"] = xr.zeros_like(dataset["temperature_2m"])
-            dataset["total_precipitation"].attrs["units"] = "mm"
         if "snowfall" in dataset and "snow_depth_cm" not in dataset:
             snowfall = dataset["snowfall"]
             units = str(snowfall.attrs.get("units", "")).lower()

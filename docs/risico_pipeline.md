@@ -184,6 +184,12 @@ Downloads use `.part` files, atomic rename, checksums, content validation, and e
 errors. UTC model initialization, valid time, lead time, units, CRS, source resolution,
 licence, URLs, and quality flags are retained.
 
+Cataloged local-model COGs preserve the native RISICO grid, mask, geotransform,
+and values. Gap repair, mask expansion, and injected zero classes are display
+transformations and must not be applied to scientific assets or analytics.
+Any enhanced portrayal must be published as a separately named derivative with
+explicit lineage.
+
 ## Commands
 
 ```powershell
@@ -298,31 +304,33 @@ These products are not replicas of the proprietary DEWETRA configurations and mu
 
 ## Local RISICOLEBANON aggregate product
 
-`RISICOLEBANON_AGGR` is computed locally from each valid-time `V` Rate of
-Spread raster produced by the pinned `risico-2023` engine. It does not ingest
-CIMA aggregate values. The processing chain calculates four spatial statistics
-for every administrative level:
+`RISICOLEBANON_AGGR` is computed locally from complete UTC days of `V` Rate of
+Spread rasters produced by the pinned `risico-2023` engine. It does not ingest
+CIMA aggregate values. Eight tri-hourly fields are pooled within each zone, and
+the processing chain calculates four statistics for every administrative level:
 
 | Statistic | Variable suffix |
 | --- | --- |
 | Mean Rate of Spread | `MEAN_V` |
-| 50th percentile Rate of Spread | `P50_MEAN_V` |
-| 75th percentile Rate of Spread | `P75_MEAN_V` |
-| 90th percentile Rate of Spread | `P90_MEAN_V` |
+| Mean of highest 50% Rate of Spread values | `P50_MEAN_V` |
+| Mean of highest 25% Rate of Spread values | `P75_MEAN_V` |
+| Mean of highest 10% Rate of Spread values | `P90_MEAN_V` |
 
 The supported resolutions are Mohafaza, Caza, and Cadast. Their boundaries come
 from the public Lebanon Atlas administrative boundary service configured by
 `CNRS_ADM1_GEOJSON_URL`, `CNRS_ADM2_GEOJSON_URL`, and
 `CNRS_ADM3_GEOJSON_URL`. Exact boundary files and checksums are registered as
 run inputs, and all 12 statistic/resolution combinations are published as COGs
-for every forecast valid time.
+for every complete forecast day.
 
-This is spatial aggregation, not temporal accumulation: selecting P75 at Caza
-resolution computes the 75th percentile of local model cells inside each Caza
-independently at that forecast frame. The dashboard selectors switch between
-real catalog variables. Technical validation checks coverage and output ranges;
-scientific status remains yellow until comparison against authoritative
-numerical reference rasters and Lebanese fire observations is complete.
+This is a pooled spatial-temporal aggregation: selecting P75 at Caza resolution
+averages the highest 25% of valid local model values across all Caza cells and
+all eight tri-hourly fields. Caza/P75 is the default dashboard view to support
+like-for-like spatial comparisons with the corresponding DEWETRA view.
+The dashboard selectors switch between real catalog variables. Technical
+validation checks coverage and output ranges; scientific status remains yellow
+until the provider's temporal aggregation and calibration contract is confirmed
+using authoritative numerical reference rasters and Lebanese fire observations.
 # Lebanon fuel-map workflow
 
 The local RISICO chain keeps the authoritative CIMA product separate from the

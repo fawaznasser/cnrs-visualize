@@ -16,7 +16,7 @@ class FireProductKey(str, Enum):
 
 @dataclass(frozen=True)
 class AggregationPolicy:
-    timezone: str = "Asia/Beirut"
+    timezone: str = "UTC"
     statistic: str = "upper_tail_mean"
     percentile: float = 75.0
     minimum_slices: int = 4
@@ -113,18 +113,19 @@ PRODUCTS: dict[FireProductKey, FireProduct] = {
         key=FireProductKey.RISICOLEBANON_AGGR,
         title="RISICOLEBANON_AGGR",
         dataset_name="RISICOLEBANON_AGGR",
-        variable_key="MOHAFAZA__P75_MEAN_V",
+        variable_key="CAZA__P75_MEAN_V",
         provider="CNRS Lebanon",
         authority="derived_from_local_risico_2023",
         product_type="local_zonal_rate_of_spread_forecast",
-        processing_version="risico-local-zonal-ros-v1",
-        cadence="after every local RISICOLEBANON forecast execution",
+        processing_version="risico-local-daily-zonal-ros-v3",
+        cadence="daily after eight complete UTC tri-hourly forecast frames",
         supports_forecast=True,
         source_product=FireProductKey.RISICOLEBANON,
         aggregation=AggregationPolicy(
-            statistic="spatial_mean_and_percentiles",
+            timezone="UTC",
+            statistic="daily_upper_tail_mean_of_pooled_tri_hourly_zone_values",
             percentile=75.0,
-            minimum_slices=1,
+            minimum_slices=8,
             expected_interval_hours=3,
         ),
     ),

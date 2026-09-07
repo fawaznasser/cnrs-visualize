@@ -150,3 +150,7 @@ def test_uses_exact_cima_aggregated_rate_of_spread_classes():
         [255, 0, 0, 255],
         [255, 64, 255, 255],
     ]
+    # TiTiler truncates the rescaled zero value to uint8 index 127. That
+    # index belongs to VERY LOW, never to the preceding provider NULL class.
+    assert style["colormap"][0][0][1] == 127
+    assert style["colormap"][1][0][0] == 127

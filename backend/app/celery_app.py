@@ -18,6 +18,7 @@ celery_app.conf.update(
     accept_content=["json"],
     enable_utc=True,
     timezone="UTC",
+    broker_connection_retry_on_startup=True,
     beat_schedule={
         "risico-quality-report-hourly": {
             "task": "risico.generate_quality_report",

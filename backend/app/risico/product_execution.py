@@ -3,8 +3,6 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
-from zoneinfo import ZoneInfo
-
 import numpy as np
 import rasterio
 
@@ -24,8 +22,8 @@ from app.risico.storage import sha256_file
 from app.risico.zonal_rate_of_spread import (
     RESOLUTIONS,
     STATISTICS,
+    aggregate_daily_rate_of_spread_statistics,
     aggregate_definition,
-    aggregate_rate_of_spread_statistics,
     aggregate_variable_key,
     load_boundary_collection,
 )
@@ -91,17 +89,28 @@ def _aggregate_local_rate_of_spread(
             f"No local RISICOLEBANON Rate of Spread assets exist for run "
             f"{model_run_time.isoformat()}",
         )
-    zone = ZoneInfo("Asia/Beirut")
+    rows_by_day: dict[str, list[dict]] = {}
+    for row in rows:
+        utc_day = row["time"].astimezone(timezone.utc).date().isoformat()
+        rows_by_day.setdefault(utc_day, []).append(row)
     if local_day:
-        rows = [
-            row
-            for row in rows
-            if row["time"].astimezone(zone).date().isoformat() == local_day
-        ]
-    if not rows:
+        rows_by_day = {
+            day: day_rows for day, day_rows in rows_by_day.items() if day == local_day
+        }
+
+    expected_hours = set(range(0, 24, 3))
+    complete_days = {
+        day: sorted(day_rows, key=lambda item: item["time"])
+        for day, day_rows in rows_by_day.items()
+        if {item["time"].astimezone(timezone.utc).hour for item in day_rows}
+        == expected_hours
+    }
+    if not complete_days:
+        requested = f" {local_day}" if local_day else ""
         raise PipelineError(
             ErrorCategory.PRODUCT_NOT_FOUND,
-            f"No local Rate of Spread assets exist for Lebanon day {local_day}",
+            f"No complete eight-frame UTC aggregation day{requested} exists for "
+            f"RISICOLEBANON run {model_run_time.isoformat()}",
         )
 
     boundary_sets = {
@@ -116,24 +125,43 @@ def _aggregate_local_rate_of_spread(
         / "risicolebanon-aggr"
         / model_run_time.strftime("%Y%m%dT%H%M%SZ")
     )
-    for row in rows:
-        path = Path(row["uri"].removeprefix("file://"))
-        if not path.is_file():
-            raise PipelineError(
-                ErrorCategory.CORRUPT_FILE,
-                f"Cataloged local Rate of Spread input does not exist: {path}",
-            )
-        with rasterio.open(path) as source:
-            profile = source.profile.copy()
-            values = source.read(1).astype("float32")
-            if source.nodata is not None:
-                values[np.isclose(values, source.nodata)] = np.nan
+    for utc_day, day_rows in sorted(complete_days.items()):
+        frames = []
+        profile = None
+        for row in day_rows:
+            path = Path(row["uri"].removeprefix("file://"))
+            if not path.is_file():
+                raise PipelineError(
+                    ErrorCategory.CORRUPT_FILE,
+                    f"Cataloged local Rate of Spread input does not exist: {path}",
+                )
+            with rasterio.open(path) as source:
+                current_profile = source.profile.copy()
+                values = source.read(1).astype("float32")
+                if source.nodata is not None:
+                    values[np.isclose(values, source.nodata)] = np.nan
+            if profile is None:
+                profile = current_profile
+            elif (
+                current_profile["height"] != profile["height"]
+                or current_profile["width"] != profile["width"]
+                or current_profile["crs"] != profile["crs"]
+                or current_profile["transform"] != profile["transform"]
+            ):
+                raise PipelineError(
+                    ErrorCategory.OUTPUT_VALIDATION_FAILED,
+                    f"RISICOLEBANON frames for {utc_day} do not share one grid",
+                )
+            frames.append(values)
 
+        stack = np.stack(frames)
+        valid_time = datetime.fromisoformat(f"{utc_day}T00:00:00+00:00")
         for resolution, boundaries in boundary_sets.items():
-            aggregates = aggregate_rate_of_spread_statistics(
-                values,
+            aggregates = aggregate_daily_rate_of_spread_statistics(
+                stack,
                 profile=profile,
                 boundaries=boundaries,
+                expected_steps=8,
             )
             for statistic_code, zonal in aggregates.items():
                 variable_key = aggregate_variable_key(resolution, statistic_code)
@@ -142,7 +170,7 @@ def _aggregate_local_rate_of_spread(
                     profile=profile,
                     definition=aggregate_definition(resolution, statistic_code),
                     variable_key=variable_key,
-                    valid_time=row["time"],
+                    valid_time=valid_time,
                     output_directory=output_root / variable_key.lower(),
                     settings=settings,
                     processing_version=product.processing_version,
@@ -151,10 +179,10 @@ def _aggregate_local_rate_of_spread(
                 outputs.append(
                     {
                         "asset": asset,
-                        "source_row": row,
+                        "source_rows": day_rows,
                         "boundaries": boundaries,
                         "statistics": zonal.metadata(),
-                        "local_day": row["time"].astimezone(zone).date().isoformat(),
+                        "aggregation_day": utc_day,
                     }
                 )
     return outputs
@@ -171,7 +199,7 @@ def aggregate_risicolebanon(
         FireProductKey.RISICOLEBANON_AGGR,
         model_run_time,
         execution_mode=execution_mode,
-        metadata={"local_day": local_day, "timezone": "Asia/Beirut"},
+        metadata={"aggregation_day": local_day, "timezone": "UTC"},
     )
     try:
         outputs = _aggregate_local_rate_of_spread(
@@ -180,17 +208,21 @@ def aggregate_risicolebanon(
             local_day=local_day,
         )
         registered_boundaries: set[str] = set()
+        registered_source_times: set[datetime] = set()
         checks = []
         for output in outputs:
             asset = output["asset"]
-            row = output["source_row"]
-            register_input(
-                run,
-                role=f"local_rate_of_spread_{row['time'].isoformat()}",
-                source_uri=row["uri"],
-                source_time=row["time"],
-                checksum=row["checksum"],
-            )
+            for row in output["source_rows"]:
+                if row["time"] in registered_source_times:
+                    continue
+                register_input(
+                    run,
+                    role=f"local_rate_of_spread_{row['time'].isoformat()}",
+                    source_uri=row["uri"],
+                    source_time=row["time"],
+                    checksum=row["checksum"],
+                )
+                registered_source_times.add(row["time"])
             boundaries = output["boundaries"]
             if boundaries.resolution not in registered_boundaries:
                 register_input(
@@ -208,7 +240,8 @@ def aggregate_risicolebanon(
                 valid_time=asset.valid_time,
                 uri=f"file://{asset.cog_path.as_posix()}",
                 metadata={
-                    "local_day": output["local_day"],
+                    "aggregation_day": output["aggregation_day"],
+                    "timezone": "UTC",
                     "statistics": output["statistics"],
                 },
             )
@@ -219,20 +252,47 @@ def aggregate_risicolebanon(
                     "status": "green",
                 }
             )
+        published_uris = [
+            f"file://{output['asset'].cog_path.as_posix()}" for output in outputs
+        ]
+        with db.get_conn() as conn:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    """
+                    DELETE FROM dataset_assets asset
+                    USING datasets dataset
+                    WHERE asset.dataset_id = dataset.id
+                      AND dataset.name = 'RISICOLEBANON_AGGR'
+                      AND asset.model_run_time = %(run_time)s
+                      AND NOT (asset.uri = ANY(%(published_uris)s))
+                    """,
+                    {
+                        "run_time": model_run_time,
+                        "published_uris": published_uris,
+                    },
+                )
+            conn.commit()
         finish_product_run(
             run,
             status="complete",
             output_count=len(outputs),
             quality_status="yellow",
             quality_checks=checks,
+            metadata={
+                "temporal_method": (
+                    "daily_upper_tail_mean_of_pooled_tri_hourly_zone_values"
+                ),
+                "timezone": "UTC",
+            },
         )
         return {
             "status": "complete",
             "product_run_id": str(run.id),
             "quality_status": "yellow",
             "quality_note": (
-                "Technically validated local output; scientific equivalence to the "
-                "CIMA product remains subject to independent numerical validation."
+                "The public DEWETRA temporal aggregation contract is implemented. "
+                "Local values still require independent numerical calibration against "
+                "an authoritative reference."
             ),
             "published": [
                 {
@@ -271,6 +331,7 @@ def execute_risicolebanon(
             "engine_release": settings.risico_release,
             "engine_commit": settings.risico_commit,
             "profile": settings.risico_profile,
+            "warm_state_mode": settings.risico_warm_state_mode,
         },
     )
     ppf_run = start_product_run(
@@ -282,6 +343,7 @@ def execute_risicolebanon(
             "engine_release": settings.risico_release,
             "engine_commit": settings.risico_commit,
             "profile": settings.risico_profile,
+            "warm_state_mode": settings.risico_warm_state_mode,
         },
     )
     try:

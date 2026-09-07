@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -13,8 +13,13 @@ import yaml
 from rasterio.features import geometry_mask, rasterize
 from shapely.geometry import shape
 
-from app.risico.publication import PublishedRisicoAsset, publish_computed_raster
+from app.risico.publication import (
+    LOCAL_RISICOLEBANON_DATASET_ID_SEED,
+    PublishedRisicoAsset,
+    publish_computed_raster,
+)
 from app.risico.portrayal import (
+    dewetra_rate_of_spread_style,
     fireline_intensity_style,
     fuel_moisture_style,
     rate_of_spread_style,
@@ -78,7 +83,7 @@ PERSISTENCE_DEFINITIONS = {
         "units": "%",
         **fuel_moisture_style(60),
         "time_step_seconds": 86400,
-        "notes": "Daily lower-tail persistence of native RISICO DFMC: mean of values at or below the pixel-wise 25th percentile. This follows the published RISICO aggregation method; the Lebanon fuel map remains research-grade.",
+        "notes": "Legacy CNRS quarter-tail DFMC research summary: mean of values at or below the pixel-wise 25th percentile. This is not the native DEWETRA DFFM P50 product and must not be used as a substitute for it.",
     },
     "V": {
         "dataset_name": "RISICO Lebanon Daily Persistent ROS",
@@ -87,7 +92,7 @@ PERSISTENCE_DEFINITIONS = {
         "units": "m/h",
         **rate_of_spread_style(300),
         "time_step_seconds": 86400,
-        "notes": "Daily upper-tail persistence of native RISICO ROS: mean of values at or above the pixel-wise 75th percentile. The Lebanon fuel map remains research-grade.",
+        "notes": "Legacy CNRS quarter-tail ROS research summary: mean of values at or above the pixel-wise 75th percentile. This is not the native DEWETRA V P50 product or the administrative AGGR product.",
     },
     "I": {
         "dataset_name": "RISICO Lebanon Daily Persistent FLI",
@@ -96,7 +101,7 @@ PERSISTENCE_DEFINITIONS = {
         "units": "kW/m",
         **fireline_intensity_style(),
         "time_step_seconds": 86400,
-        "notes": "Daily upper-tail persistence of native RISICO FLI: mean of values at or above the pixel-wise 75th percentile. The Lebanon fuel map remains research-grade.",
+        "notes": "Legacy CNRS quarter-tail FLI research summary: mean of values at or above the pixel-wise 75th percentile. This is a supporting research layer, not a native DEWETRA product.",
     },
     "W": {
         "dataset_name": "RISICO Lebanon Daily Persistent Wind-Topography Effect",
@@ -105,7 +110,66 @@ PERSISTENCE_DEFINITIONS = {
         "units": "index",
         **wind_topography_style(),
         "time_step_seconds": 86400,
-        "notes": "Daily upper-tail persistence of the native RISICO wind-topography effect: mean of values at or above the pixel-wise 75th percentile.",
+        "notes": "Legacy CNRS quarter-tail wind-topography research summary: mean of values at or above the pixel-wise 75th percentile. This is a supporting research layer, not a native DEWETRA product.",
+    },
+}
+
+DAILY_NATIVE_DEFINITIONS = {
+    "DFFM_P50": {
+        "dataset_name": "RISICOLEBANON",
+        "dataset_id_seed": LOCAL_RISICOLEBANON_DATASET_ID_SEED,
+        "display_name": "Fine Fuel Moisture Content (P50)",
+        "slug": "risicolebanon-dffm-p50",
+        "units": "%",
+        **fuel_moisture_style(60),
+        "time_step_seconds": 86400,
+        "dataset_time_step_seconds": 10800,
+        "notes": (
+            "Daily local RISICO fine-fuel moisture summary: mean of the four "
+            "driest tri-hourly frames in a complete UTC day."
+        ),
+    },
+    "DFFM_MEAN": {
+        "dataset_name": "RISICOLEBANON",
+        "dataset_id_seed": LOCAL_RISICOLEBANON_DATASET_ID_SEED,
+        "display_name": "Fine Fuel Moisture Content (MEAN)",
+        "slug": "risicolebanon-dffm-mean",
+        "units": "%",
+        **fuel_moisture_style(60),
+        "time_step_seconds": 86400,
+        "dataset_time_step_seconds": 10800,
+        "notes": (
+            "Daily local RISICO fine-fuel moisture summary: mean of all eight "
+            "tri-hourly frames in a complete UTC day."
+        ),
+    },
+    "V_P50": {
+        "dataset_name": "RISICOLEBANON",
+        "dataset_id_seed": LOCAL_RISICOLEBANON_DATASET_ID_SEED,
+        "display_name": "Rate of Spread (P50)",
+        "slug": "risicolebanon-v-p50",
+        "units": "m/h",
+        **dewetra_rate_of_spread_style(),
+        "time_step_seconds": 86400,
+        "dataset_time_step_seconds": 10800,
+        "notes": (
+            "Daily local RISICO rate-of-spread summary: mean of the four highest "
+            "tri-hourly frames in a complete UTC day."
+        ),
+    },
+    "V_MEAN": {
+        "dataset_name": "RISICOLEBANON",
+        "dataset_id_seed": LOCAL_RISICOLEBANON_DATASET_ID_SEED,
+        "display_name": "Rate of Spread (MEAN)",
+        "slug": "risicolebanon-v-mean",
+        "units": "m/h",
+        **dewetra_rate_of_spread_style(),
+        "time_step_seconds": 86400,
+        "dataset_time_step_seconds": 10800,
+        "notes": (
+            "Daily local RISICO rate-of-spread summary: mean of all eight "
+            "tri-hourly frames in a complete UTC day."
+        ),
     },
 }
 
@@ -170,7 +234,7 @@ def classify_fire_danger(index: np.ndarray, class_breaks: list[float]) -> np.nda
 
 
 def aggregate_daily_persistence(stack: np.ndarray, *, lower_tail: bool) -> np.ndarray:
-    """Average the most persistent quarter of valid sub-daily values per cell."""
+    """Compute the legacy CNRS quarter-tail research summary per cell."""
     threshold = np.nanpercentile(stack, 25 if lower_tail else 75, axis=0)
     selected = stack <= threshold if lower_tail else stack >= threshold
     selected &= np.isfinite(stack)
@@ -182,6 +246,28 @@ def aggregate_daily_persistence(stack: np.ndarray, *, lower_tail: bool) -> np.nd
         out=np.full(total.shape, np.nan, dtype="float32"),
         where=count > 0,
     ).astype("float32")
+
+
+def aggregate_daily_native_field(
+    stack: np.ndarray,
+    *,
+    select: str,
+) -> np.ndarray:
+    """Compute documented RISICO daily pixel summaries from eight 3-hour frames."""
+    values = np.asarray(stack, dtype="float32")
+    if values.ndim != 3 or values.shape[0] != 8:
+        raise ValueError("Daily RISICO summaries require exactly eight tri-hourly frames")
+    complete = np.all(np.isfinite(values), axis=0)
+    sorted_values = np.sort(values, axis=0)
+    if select == "mean":
+        result = np.mean(values, axis=0)
+    elif select == "driest-half":
+        result = np.mean(sorted_values[:4], axis=0)
+    elif select == "highest-half":
+        result = np.mean(sorted_values[-4:], axis=0)
+    else:
+        raise ValueError(f"Unsupported daily RISICO summary: {select}")
+    return np.where(complete, result, np.nan).astype("float32")
 
 
 def aggregate_governorates(
@@ -365,6 +451,55 @@ def publish_cnrs_fire_products(
                         f"risico-{settings.risico_model_version}-persistence-"
                         f"{settings.risico_commit[:12]}"
                     ),
+                )
+            )
+
+    utc_days: dict[str, list[tuple[datetime, dict[str, PublishedRisicoAsset]]]] = (
+        defaultdict(list)
+    )
+    for valid_time, assets in sorted(grouped.items()):
+        utc_day = valid_time.astimezone(timezone.utc).date().isoformat()
+        utc_days[utc_day].append((valid_time, assets))
+    expected_hours = set(range(0, 24, 3))
+    for utc_day, day_slices in sorted(utc_days.items()):
+        if {item[0].astimezone(timezone.utc).hour for item in day_slices} != expected_hours:
+            continue
+        if not all({"dffm", "V"}.issubset(assets) for _, assets in day_slices):
+            continue
+        day_slices.sort(key=lambda item: item[0])
+        dffm_slices = [_read_asset(assets["dffm"])[0] for _, assets in day_slices]
+        spread_slices = [_read_asset(assets["V"])[0] for _, assets in day_slices]
+        profile = _read_asset(day_slices[0][1]["V"])[1]
+        summaries = {
+            "DFFM_P50": aggregate_daily_native_field(
+                np.stack(dffm_slices), select="driest-half"
+            ),
+            "DFFM_MEAN": aggregate_daily_native_field(
+                np.stack(dffm_slices), select="mean"
+            ),
+            "V_P50": aggregate_daily_native_field(
+                np.stack(spread_slices), select="highest-half"
+            ),
+            "V_MEAN": aggregate_daily_native_field(
+                np.stack(spread_slices), select="mean"
+            ),
+        }
+        daily_time = datetime.fromisoformat(f"{utc_day}T00:00:00+00:00")
+        for variable_key, data in summaries.items():
+            published.append(
+                publish_computed_raster(
+                    data=data,
+                    profile=profile,
+                    definition=DAILY_NATIVE_DEFINITIONS[variable_key],
+                    variable_key=variable_key,
+                    valid_time=daily_time,
+                    output_directory=output_directory / variable_key.lower(),
+                    settings=settings,
+                    processing_version=(
+                        f"risico-{settings.risico_model_version}-daily-native-v1-"
+                        f"{settings.risico_commit[:12]}"
+                    ),
+                    model_run_time=run_time,
                 )
             )
     return tuple(published)

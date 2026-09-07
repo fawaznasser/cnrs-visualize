@@ -120,6 +120,41 @@ def build_versioned_fuel_map(
             str(value): int(np.count_nonzero(land_cover[unknown] == value))
             for value in sorted(int(item) for item in np.unique(land_cover[unknown]))
         }
+        source_class_audit = []
+        for source_class in sorted(int(item) for item in np.unique(land_cover[source_valid])):
+            mapping = mappings.get(source_class)
+            cells = source_valid & (land_cover == source_class)
+            mapped_values = fuel[cells]
+            if mapping is None:
+                disposition = "unknown"
+            elif mapping.risico_fuel_class:
+                disposition = "combustible"
+            elif mapping.validation_status.startswith("excluded_"):
+                disposition = "explicit_non_fuel"
+            else:
+                disposition = "unknown"
+            source_class_audit.append(
+                {
+                    "source_class": source_class,
+                    "source_description": (
+                        mapping.source_description if mapping else "Unmapped source class"
+                    ),
+                    "cell_count": int(np.count_nonzero(cells)),
+                    "disposition": disposition,
+                    "risico_fuel_class": (
+                        mapping.risico_fuel_class if mapping else None
+                    ),
+                    "validation_status": (
+                        mapping.validation_status if mapping else "missing_mapping"
+                    ),
+                    "rendered_zero_cells": int(
+                        np.count_nonzero(mapped_values == NON_FUEL_CODE)
+                    ),
+                    "unknown_cells": int(
+                        np.count_nonzero(mapped_values == FUEL_MAP_NODATA)
+                    ),
+                }
+            )
 
         profile = source.profile.copy()
         profile.update(
@@ -181,6 +216,7 @@ def build_versioned_fuel_map(
             "combustible_cells": combustible_count,
             "combustible_fraction": combustible_count / valid_count if valid_count else 0.0,
             "unknown_source_classes": unknown_classes,
+            "source_class_audit": source_class_audit,
             "applied_mask_cells": applied_masks,
             "model_ready": metadata.get("status") in {"validated", "operational"} and not unknown_classes,
             "limitations": metadata.get("notes"),

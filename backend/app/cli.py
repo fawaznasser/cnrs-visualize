@@ -46,8 +46,12 @@ from app.risico.public_calibration import (
     cross_validate_reference_fitted_ppf,
     load_pair_manifest,
 )
-from app.risico.publication import publish_risico_outputs
+from app.risico.publication import (
+    publish_risico_outputs,
+    synchronize_risico_catalog_checksums,
+)
 from app.risico.ppf import prepare_ppf_input
+from app.risico.product_execution import parse_utc
 from app.risico.providers import EcmwfOpenWildfireAdapter
 from app.risico.static_sources import (
     copernicus_dem_urls,
@@ -198,6 +202,12 @@ def republish_risico_native_command(args) -> None:
         or static_root / "jrc-permanent-water-mask.tif"
     )
     boundary_features = load_adm1_features(settings)
+    valid_times = (
+        {parse_utc(value) for value in args.valid_time}
+        if args.valid_time
+        else None
+    )
+    variable_keys = set(args.variable) if args.variable else None
     runs = []
     for run_directory in sorted(root.glob("*T*Z")):
         if args.run_key and run_directory.name not in set(args.run_key):
@@ -219,13 +229,18 @@ def republish_risico_native_command(args) -> None:
             fuel_map_path=fuel_map_path,
             water_mask_path=water_mask_path,
             portrayal_enhancements=True,
+            variable_keys=variable_keys,
+            valid_times=valid_times,
         )
-        derived_assets = publish_cnrs_fire_products(
-            base_assets=assets,
-            run_time=run_time,
-            output_directory=run_directory / "cnrs-products",
-            settings=settings,
-        )
+        if variable_keys is None and valid_times is None:
+            derived_assets = publish_cnrs_fire_products(
+                base_assets=assets,
+                run_time=run_time,
+                output_directory=run_directory / "cnrs-products",
+                settings=settings,
+            )
+        else:
+            derived_assets = ()
         runs.append(
             {
                 "model_run_time": run_time.isoformat(),
@@ -248,6 +263,10 @@ def prepare_static_command(_args) -> None:
     from app.risico.tasks import ingest_static_layers
 
     _print(ingest_static_layers.run("default"))
+
+
+def synchronize_risico_checksums_command(_args) -> None:
+    _print(synchronize_risico_catalog_checksums())
 
 
 def build_fuel_map_command(args) -> None:
@@ -932,7 +951,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     command = commands.add_parser("republish-risico-native")
     command.add_argument("--run-key", action="append")
+    command.add_argument("--variable", action="append")
+    command.add_argument("--valid-time", action="append")
     command.set_defaults(handler=republish_risico_native_command)
+
+    command = commands.add_parser("synchronize-risico-checksums")
+    command.set_defaults(handler=synchronize_risico_checksums_command)
 
     command = commands.add_parser("small-e2e")
     command.add_argument("--output", default="./data/test-risico")

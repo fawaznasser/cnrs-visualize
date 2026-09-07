@@ -395,6 +395,27 @@ const RISICO_AGGR_STATISTICS = [
 
 const RISICO_AGGR_RESOLUTIONS = ["Mohafaza", "Caza", "Cadast"];
 
+const RISICOLEBANON_VARIABLE_GROUPS = [
+  {
+    label: "Tri-hourly model fields",
+    variables: [
+      { key: "I", label: "Fireline Intensity (kW/m)" },
+      { key: "dffm", label: "Fine Fuel Moisture Content" },
+      { key: "V", label: "Rate of Spread (m/h)" },
+      { key: "W", label: "Effect of Wind on ROS (-)" },
+    ],
+  },
+  {
+    label: "Daily summaries",
+    variables: [
+      { key: "DFFM_P50", label: "Fine Fuel Moisture Content (P50)" },
+      { key: "DFFM_MEAN", label: "Fine Fuel Moisture Content (MEAN)" },
+      { key: "V_P50", label: "Rate of Spread (P50) (m/h)" },
+      { key: "V_MEAN", label: "Rate of Spread (MEAN) (m/h)" },
+    ],
+  },
+];
+
 function aggregateVariableMetadata(variable: Variable | undefined) {
   const style = parseStyle(variable?.style_default);
   const keyParts = variable?.variable_key?.split("__") || [];
@@ -419,13 +440,16 @@ function aggregateVariableMetadata(variable: Variable | undefined) {
 
 function preferredDatasetVariable(dataset: Dataset | undefined) {
   const variables = dataset?.variables || [];
+  if (dataset?.name === "RISICOLEBANON") {
+    return variables.find((variable) => variable.variable_key === "V") || variables[0];
+  }
   if (dataset?.name !== "RISICOLEBANON_AGGR") return variables[0];
   return (
     variables.find((variable) => aggregateVariableMetadata(variable).isDefault) ||
     variables.find(
       (variable) =>
         aggregateVariableMetadata(variable).sourceVariable === "P75_MEAN_V" &&
-        aggregateVariableMetadata(variable).spatialResolution === "Mohafaza"
+        aggregateVariableMetadata(variable).spatialResolution === "Caza"
     ) ||
     variables[0]
   );
@@ -766,7 +790,9 @@ function buildTileUrl(uri: string, style: any, cacheBust?: string) {
   params.set("url", uri);
   const normalizedResampling =
     style?.resampling === "linear" ? "bilinear" : style?.resampling;
-  if (typeof style?.bidx === "number") {
+  if (typeof style?.expression === "string" && style.expression.trim()) {
+    params.set("expression", style.expression.trim());
+  } else if (typeof style?.bidx === "number") {
     params.set("bidx", String(style.bidx));
   }
   if (style?.nodata !== undefined && style?.nodata !== null) {
@@ -1964,6 +1990,15 @@ function datasetHazardNavigationKey(
   return null;
 }
 
+function supportsNonBurnableDisplayMode(selection: RasterSelection | null) {
+  if (!selection) return false;
+  return (
+    ["RISICOLEBANON", "RISICOLEBANON Local PPF Reconstruction"].includes(
+      selection.dataset.name
+    ) && ["I", "IPPF"].includes(selection.variable.variable_key)
+  );
+}
+
 export default function Home() {
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<any>(null);
@@ -1985,6 +2020,9 @@ export default function Home() {
   const [activeRaster, setActiveRaster] = useState<RasterSelection | null>(null);
   const [activeVectors, setActiveVectors] = useState<VectorLayer[]>([]);
   const [opacity, setOpacity] = useState(0.8);
+  const [firelineDisplayMode, setFirelineDisplayMode] = useState<
+    "fuel-only" | "cima-classes"
+  >("fuel-only");
   const [isPlaying, setIsPlaying] = useState(false);
   const playIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({});
@@ -2472,6 +2510,16 @@ export default function Home() {
       ),
     };
   }, [activeRaster]);
+  const activeRisicoLebanonVariables = useMemo(() => {
+    if (activeRaster?.dataset.name !== "RISICOLEBANON") return null;
+    const available = new Map(
+      (activeRaster.dataset.variables || []).map((variable) => [
+        variable.variable_key,
+        variable,
+      ])
+    );
+    return { available };
+  }, [activeRaster]);
 
   const featuredDatasetButtons = useMemo(() => {
     const datasetList = Array.isArray(datasets) ? datasets : [];
@@ -2660,8 +2708,21 @@ export default function Home() {
   );
 
   const rasterStyle = useMemo(() => {
-    return effectiveRasterStyle(activeRaster, precipLegendSettings, cumulativeRaster);
-  }, [activeRaster, precipLegendSettings, cumulativeRaster]);
+    const style = effectiveRasterStyle(
+      activeRaster,
+      precipLegendSettings,
+      cumulativeRaster
+    );
+    if (
+      supportsNonBurnableDisplayMode(activeRaster) &&
+      firelineDisplayMode === "fuel-only"
+    ) {
+      // Preserve intrinsic NoData while masking only the explicit 0 kW/m
+      // non-burnable class in TiTiler's expression result.
+      return { ...style, expression: "b1/(b1!=0)" };
+    }
+    return style;
+  }, [activeRaster, precipLegendSettings, cumulativeRaster, firelineDisplayMode]);
 
   const availableCumulativeOptions = useMemo(() => {
     if (!activeRaster || !isPrecipitationSelection(activeRaster)) {
@@ -3488,6 +3549,14 @@ export default function Home() {
     );
   };
 
+  const selectRisicoLebanonVariable = async (variableKey: string) => {
+    if (!activeRaster || !activeRisicoLebanonVariables) return;
+    const variable = activeRisicoLebanonVariables.available.get(variableKey);
+    if (!variable || variable.variable_key === activeRaster.variable.variable_key) return;
+    const preferredTime = activeRaster.assets[activeRaster.selectedIndex]?.time;
+    await activateRasterVariable(activeRaster.dataset, variable, preferredTime);
+  };
+
   const selectActiveRasterIndex = (index: number) => {
     setIsPlaying(false);
     setActiveRaster((previous) => {
@@ -4250,6 +4319,46 @@ export default function Home() {
                   )}
                 </div>
               </div>
+              {activeRisicoLebanonVariables && (
+                <div className="aggregate-dimension-control">
+                  <div className="aggregate-dimension-heading">
+                    <span>Model variable</span>
+                    <span>Local RISICO-2023 output</span>
+                  </div>
+                  <label className="aggregate-dimension-field">
+                    <span>Displayed field</span>
+                    <select
+                      value={activeRaster.variable.variable_key}
+                      onChange={(event) =>
+                        void selectRisicoLebanonVariable(event.target.value)
+                      }
+                    >
+                      {RISICOLEBANON_VARIABLE_GROUPS.map((group) => (
+                        <optgroup key={group.label} label={group.label}>
+                          {group.variables.map((item) => {
+                            const available = activeRisicoLebanonVariables.available.has(
+                              item.key
+                            );
+                            return (
+                              <option
+                                key={item.key}
+                                value={item.key}
+                                disabled={!available}
+                              >
+                                {item.label}{available ? "" : " (unavailable)"}
+                              </option>
+                            );
+                          })}
+                        </optgroup>
+                      ))}
+                    </select>
+                  </label>
+                  <div className="aggregate-dimension-status">
+                    Native fields are tri-hourly; P50 and MEAN fields are complete-day
+                    summaries from eight UTC frames.
+                  </div>
+                </div>
+              )}
               {activeAggregateSelection && (
                 <div className="aggregate-dimension-control">
                   <div className="aggregate-dimension-heading">
@@ -4541,6 +4650,40 @@ export default function Home() {
                   </div>
                   <div className="active-info-text">
                     Owner cadence: {activeFireProduct.cadence}
+                  </div>
+                </div>
+              )}
+              {supportsNonBurnableDisplayMode(activeRaster) && (
+                <div className="active-info-box fireline-display-control">
+                  <div className="active-info-title">Zero-class display</div>
+                  <div className="fireline-display-options">
+                    <button
+                      type="button"
+                      className={
+                        firelineDisplayMode === "fuel-only"
+                          ? "cumulative-chip active"
+                          : "cumulative-chip"
+                      }
+                      onClick={() => setFirelineDisplayMode("fuel-only")}
+                    >
+                      Fuel-only
+                    </button>
+                    <button
+                      type="button"
+                      className={
+                        firelineDisplayMode === "cima-classes"
+                          ? "cumulative-chip active"
+                          : "cumulative-chip"
+                      }
+                      onClick={() => setFirelineDisplayMode("cima-classes")}
+                    >
+                      CIMA classes
+                    </button>
+                  </div>
+                  <div className="active-info-text">
+                    {firelineDisplayMode === "fuel-only"
+                      ? "Exact 0 kW/m non-burnable cells are transparent; modeled positive intensity is unchanged."
+                      : "The operational threshold palette is shown unchanged, including cyan for 0 kW/m non-burnable land."}
                   </div>
                 </div>
               )}

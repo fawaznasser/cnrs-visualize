@@ -767,7 +767,14 @@ def ingest_firms(hours: int = 24, sources: list[str] | None = None):
 @celery_app.task(name="risico.run_model")
 def run_risico_model(run_time: str, manifest_path: str):
     settings = get_risico_settings()
-    required = {"temperature_2m", "relative_humidity_2m", "wind_speed_10m"}
+    required = {
+        "temperature_2m",
+        "relative_humidity_2m",
+        "u_wind_10m",
+        "v_wind_10m",
+        "wind_speed_10m",
+        "total_precipitation",
+    }
     rows = db.fetch_all(
         """
         SELECT DISTINCT variable_name
@@ -867,6 +874,9 @@ def run_risico_model(run_time: str, manifest_path: str):
             settings.risico_water_mask_path
             or static_directory / "jrc-permanent-water-mask.tif"
         ),
+        # Preserve model values on combustible cells while portraying only
+        # explicitly classified non-fuel land as the operational 0 class.
+        # Permanent water and unknown/unmapped cells remain transparent.
         portrayal_enhancements=True,
     )
     return {
@@ -1028,6 +1038,7 @@ def publish_cnrs_products_from_catalog():
         JOIN dataset_assets a
           ON a.dataset_id = d.id AND a.variable_key = v.variable_key
         WHERE d.name IN (
+            'RISICOLEBANON',
             'RISICO Local Dead Fine Fuel Moisture',
             'RISICO Local Potential Rate of Spread',
             'RISICO Local Potential Fireline Intensity',
@@ -1135,6 +1146,23 @@ def _forecast_freshness(
     return "red", latency
 
 
+def _quality_report_details(settings, row: dict) -> dict:
+    return {
+        "bbox": settings.lebanon_bbox,
+        "latest_valid_time": (
+            row["latest_valid_time"].isoformat()
+            if row["latest_valid_time"]
+            else None
+        ),
+        "latest_retrieval_time": (
+            row["latest_retrieval"].isoformat()
+            if row["latest_retrieval"]
+            else None
+        ),
+        "freshness_basis": "model_run_time",
+    }
+
+
 @celery_app.task(name="risico.generate_quality_report")
 def generate_quality_report():
     settings = get_risico_settings()
@@ -1164,14 +1192,7 @@ def generate_quality_report():
                 "status": status,
                 "latest": source_time,
                 "latency": latency,
-                "details": Json(
-                    {
-                        "bbox": settings.lebanon_bbox,
-                        "latest_valid_time": row["latest_valid_time"],
-                        "latest_retrieval_time": row["latest_retrieval"],
-                        "freshness_basis": "model_run_time",
-                    }
-                ),
+                "details": Json(_quality_report_details(settings, row)),
             },
         )
         reports.append({"component": component, "status": status, "latency_seconds": latency})

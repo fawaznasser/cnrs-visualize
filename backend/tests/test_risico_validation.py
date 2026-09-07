@@ -2,10 +2,20 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
 from app.risico.validation import (
+    _asset_constraint,
     _confidence_is_usable,
+    _core_product_freshness_check,
+    _is_required_variable,
+    _local_scientific_configuration_check,
     _overall_status,
     _timeline_failures,
 )
+
+
+class ScientificSettings:
+    risico_warm_state_mode = "cold_start"
+    risico_ppf_path = None
+    risico_profile = "research_unvalidated"
 
 
 def test_validation_status_is_red_when_any_check_fails():
@@ -25,6 +35,58 @@ def test_validation_status_remains_yellow_until_scientific_checks_pass():
 def test_validation_status_is_green_when_all_checks_pass():
     checks = [{"status": "green"}, {"status": "green"}]
     assert _overall_status(checks) == "green"
+
+
+def test_core_product_freshness_reports_stale_and_missing_products():
+    now = datetime(2026, 8, 3, 12, tzinfo=timezone.utc)
+    check = _core_product_freshness_check(
+        [
+            {
+                "product_key": "risicolebanon",
+                "model_run_time": now - timedelta(hours=40),
+            }
+        ],
+        now=now,
+    )
+
+    assert check["status"] == "red"
+    assert {item["status"] for item in check["details"]["products"]} == {"red"}
+
+
+def test_local_scientific_configuration_exposes_uncalibrated_inputs():
+    check = _local_scientific_configuration_check(ScientificSettings())
+
+    assert check["status"] == "yellow"
+    assert len(check["details"]["issues"]) == 3
+
+
+def test_multivariable_risicolebanon_assets_use_variable_specific_ranges():
+    assert _asset_constraint("RISICOLEBANON", "V") == (0.0, None)
+    assert _asset_constraint("RISICOLEBANON", "dffm") == (0.0, 100.0)
+    assert _asset_constraint("RISICOLEBANON", "W") == (0.0, 7.0)
+    assert _asset_constraint("RISICOLEBANON", "unknown") is None
+
+
+def test_local_aggregate_accepts_all_configured_resolution_statistics():
+    assert _asset_constraint("RISICOLEBANON_AGGR", "CAZA__P75_MEAN_V") == (
+        0.0,
+        None,
+    )
+
+
+def test_authoritative_aggregate_accepts_namespaced_variable_key():
+    assert _asset_constraint(
+        "RISICO LIBANO AGGR",
+        "MOHAFAZA__GEN-PERC75-V",
+    ) == (0.0, None)
+    assert _is_required_variable(
+        "RISICO LIBANO AGGR",
+        "MOHAFAZA__GEN-PERC75-V",
+    )
+    assert not _is_required_variable(
+        "RISICO LIBANO AGGR",
+        "MOHAFAZA__OTHER",
+    )
 
 
 def test_firms_confidence_filter_accepts_nominal_high_and_numeric_values():

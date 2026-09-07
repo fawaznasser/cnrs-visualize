@@ -98,6 +98,9 @@ class RisicoSettings:
     risico_urban_mask_path: Path | None
     risico_bare_mask_path: Path | None
     cnrs_fire_calibration_path: Path
+    cnrs_adm1_path: Path | None
+    cnrs_adm2_path: Path | None
+    cnrs_adm3_path: Path | None
     cnrs_adm1_geojson_url: str
     cnrs_adm2_geojson_url: str
     cnrs_adm3_geojson_url: str
@@ -223,6 +226,24 @@ def get_risico_settings() -> RisicoSettings:
                 "/app/config/risico/cnrs_fire_calibration_research.yaml",
             )
         ),
+        cnrs_adm1_path=Path(value) if (
+            value := os.getenv(
+                "CNRS_ADM1_PATH",
+                "/app/config/risico/reference/administrative_utm/Mohafaza.shp",
+            )
+        ) else None,
+        cnrs_adm2_path=Path(value) if (
+            value := os.getenv(
+                "CNRS_ADM2_PATH",
+                "/app/config/risico/reference/administrative_utm/Caza.shp",
+            )
+        ) else None,
+        cnrs_adm3_path=Path(value) if (
+            value := os.getenv(
+                "CNRS_ADM3_PATH",
+                "/app/config/risico/reference/administrative_utm/Cadast.shp",
+            )
+        ) else None,
         cnrs_adm1_geojson_url=os.getenv(
             "CNRS_ADM1_GEOJSON_URL",
             "https://services7.arcgis.com/OixUjmnC9qQkjog0/ArcGIS/rest/services/"

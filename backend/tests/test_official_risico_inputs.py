@@ -134,7 +134,7 @@ def test_forecast_chain_state_is_explicitly_experimental(tmp_path):
     assert "20260721T000000Z" not in str(state)
 
 
-def test_prepare_weather_adds_zero_precipitation_when_absent(tmp_path):
+def test_prepare_weather_rejects_missing_precipitation(tmp_path):
     source = tmp_path / "normalized.nc"
     destination = tmp_path / "official.nc"
     time = [np.datetime64("2026-07-16T00:00:00")]
@@ -148,13 +148,8 @@ def test_prepare_weather_adds_zero_precipitation_when_absent(tmp_path):
         coords={"time": time, "latitude": [33.9], "longitude": [35.5]},
     )
     dataset.to_netcdf(source)
-    run_time = prepare_official_weather(source, destination)
-    assert run_time.year == 2026
-    with xr.open_dataset(destination) as prepared:
-        assert "total_precipitation" in prepared
-        assert prepared["latitude"].dims == ("y", "x")
-        assert prepared["longitude"].dims == ("y", "x")
-        assert prepared["temperature_2m"].dims == ("time", "y", "x")
+    with pytest.raises(PipelineError, match="total_precipitation"):
+        prepare_official_weather(source, destination)
 
 
 def test_prepare_weather_uses_date_only_epoch_for_12z_cycle(tmp_path):
@@ -166,6 +161,7 @@ def test_prepare_weather_uses_date_only_epoch_for_12z_cycle(tmp_path):
             "relative_humidity_2m": (("time", "latitude", "longitude"), [[[40.0]]]),
             "u_wind_10m": (("time", "latitude", "longitude"), [[[2.0]]]),
             "v_wind_10m": (("time", "latitude", "longitude"), [[[1.0]]]),
+            "total_precipitation": (("time", "latitude", "longitude"), [[[0.0]]]),
         },
         coords={
             "time": [np.datetime64("2026-07-19T12:00:00")],
@@ -194,6 +190,10 @@ def test_prepare_weather_interpolates_continuous_fields_to_risico_grid(tmp_path)
             "relative_humidity_2m": (("time", "latitude", "longitude"), values + 30),
             "u_wind_10m": (("time", "latitude", "longitude"), values + 1),
             "v_wind_10m": (("time", "latitude", "longitude"), values + 2),
+            "total_precipitation": (
+                ("time", "latitude", "longitude"),
+                np.zeros_like(values),
+            ),
         },
         coords={
             "time": [np.datetime64("2026-07-21T00:00:00")],
@@ -253,6 +253,10 @@ def test_prepare_weather_accepts_an_already_aligned_risico_grid(tmp_path):
             "relative_humidity_2m": (("time", "y", "x"), values * 40),
             "u_wind_10m": (("time", "y", "x"), values * 2),
             "v_wind_10m": (("time", "y", "x"), values),
+            "total_precipitation": (
+                ("time", "y", "x"),
+                np.zeros_like(values),
+            ),
         },
         coords={
             "time": [np.datetime64("2026-07-21T00:00:00")],
@@ -286,6 +290,10 @@ def test_prepare_weather_interpolates_a_stored_rectilinear_mesh(tmp_path):
             "relative_humidity_2m": (("time", "y", "x"), values + 30),
             "u_wind_10m": (("time", "y", "x"), values + 1),
             "v_wind_10m": (("time", "y", "x"), values + 2),
+            "total_precipitation": (
+                ("time", "y", "x"),
+                np.zeros_like(values),
+            ),
         },
         coords={
             "time": [np.datetime64("2026-07-21T00:00:00")],
@@ -333,6 +341,10 @@ def test_prepare_weather_reuses_a_stored_mesh_for_engine_sampling(tmp_path):
             "relative_humidity_2m": (("time", "y", "x"), values * 40),
             "u_wind_10m": (("time", "y", "x"), values * 2),
             "v_wind_10m": (("time", "y", "x"), values),
+            "total_precipitation": (
+                ("time", "y", "x"),
+                np.zeros_like(values),
+            ),
         },
         coords={
             "time": [np.datetime64("2026-07-21T00:00:00")],
@@ -384,6 +396,10 @@ def test_prepare_weather_keeps_native_grid_for_engine_sampling(tmp_path):
             ),
             "u_wind_10m": (("time", "latitude", "longitude"), values + 1),
             "v_wind_10m": (("time", "latitude", "longitude"), values + 2),
+            "total_precipitation": (
+                ("time", "latitude", "longitude"),
+                np.zeros_like(values),
+            ),
             "unused_field": (("time", "latitude", "longitude"), values + 3),
         },
         coords={
@@ -485,7 +501,7 @@ def test_risico_fireline_portrayal_distinguishes_non_burnable_land_from_water(tm
     }]
     _write_slice(
         np.asarray(
-            [[10, 10, 10], [10, np.nan, np.nan], [10, 10, 10]],
+            [[np.nan, 10, 10], [10, np.nan, np.nan], [10, 10, 10]],
             dtype="float32",
         ),
         np.asarray([32.5, 33.5, 34.5]),
@@ -495,11 +511,13 @@ def test_risico_fireline_portrayal_distinguishes_non_burnable_land_from_water(tm
         fuel_map_path=fuel_map_path,
         water_mask_path=water_mask_path,
         portrayal_enhancements=True,
+        maximum_combustible_gap_fraction=1.0,
     )
 
     with rasterio.open(path) as source:
         values = source.read(1)
-        assert values[0, 0] == 10
+        # Source latitudes are ascending; publication writes a north-up raster.
+        assert values[2, 0] == source.nodata
         assert values[1, 1] == 0
         assert values[1, 2] == source.nodata
         assert source.transform == cover_profile["transform"]

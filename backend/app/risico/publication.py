@@ -28,6 +28,7 @@ from app.risico.storage import sha256_file
 
 LOCAL_IPPF_DATASET_NAME = "RISICOLEBANON Local PPF Reconstruction"
 LOCAL_IPPF_DATASET_ID_SEED = "RISICO Lebanon Operational Fireline Intensity - PPF"
+LOCAL_RISICOLEBANON_DATASET_ID_SEED = "RISICO Local Potential Rate of Spread"
 
 
 @dataclass(frozen=True)
@@ -41,29 +42,35 @@ class PublishedRisicoAsset:
 
 OUTPUT_DEFINITIONS = {
     "dffm": {
-        "dataset_name": "RISICO Local Dead Fine Fuel Moisture",
-        "display_name": "Dead Fine Fuel Moisture",
+        "dataset_name": "RISICOLEBANON",
+        "dataset_id_seed": LOCAL_RISICOLEBANON_DATASET_ID_SEED,
+        "display_name": "Fine Fuel Moisture Content",
         "default_units": "%",
+        "time_step_seconds": 10800,
         **fuel_moisture_style(),
     },
     "V": {
         "dataset_name": "RISICOLEBANON",
         # Preserve the existing local V dataset and its historical assets.
-        "dataset_id_seed": "RISICO Local Potential Rate of Spread",
+        "dataset_id_seed": LOCAL_RISICOLEBANON_DATASET_ID_SEED,
         "display_name": "Rate of Spread",
         "default_units": "m/h",
+        "time_step_seconds": 10800,
         **dewetra_rate_of_spread_style(),
     },
     "I": {
-        "dataset_name": "RISICO Local Potential Fireline Intensity",
-        "display_name": "Potential Fireline Intensity",
+        "dataset_name": "RISICOLEBANON",
+        "dataset_id_seed": LOCAL_RISICOLEBANON_DATASET_ID_SEED,
+        "display_name": "Fireline Intensity",
         "default_units": "kW/m",
+        "time_step_seconds": 10800,
         **fireline_intensity_style(),
     },
     "VPPF": {
         "dataset_name": "RISICO Local PPF-Adjusted Rate of Spread",
         "display_name": "Mean Rate of Spread - PPF",
         "default_units": "m/h",
+        "time_step_seconds": 10800,
         **rate_of_spread_style(),
     },
     "IPPF": {
@@ -72,18 +79,22 @@ OUTPUT_DEFINITIONS = {
         "dataset_id_seed": LOCAL_IPPF_DATASET_ID_SEED,
         "display_name": "Fireline Intensity - PPF",
         "default_units": "kW/m",
+        "time_step_seconds": 10800,
         **fireline_intensity_style(),
     },
     "W": {
-        "dataset_name": "RISICO Local Wind-Topography Effect",
-        "display_name": "Wind-Topography Effect",
+        "dataset_name": "RISICOLEBANON",
+        "dataset_id_seed": LOCAL_RISICOLEBANON_DATASET_ID_SEED,
+        "display_name": "Effect of Wind on ROS",
         "default_units": "index",
+        "time_step_seconds": 10800,
         **wind_topography_style(),
     },
     "meteoIndex2": {
         "dataset_name": "RISICO Local Meteorological Fire Danger",
         "display_name": "Meteorological Fire Danger Index",
         "default_units": "index",
+        "time_step_seconds": 10800,
         **meteorological_fire_danger_style(),
     },
 }
@@ -188,10 +199,9 @@ def _write_slice(
             output_crs = source.crs
             fuel_nodata = int(source.nodata) if source.nodata is not None else 255
         combustible = (fuel_map > 0) & (fuel_map != fuel_nodata)
-        values = _repair_internal_grid_gaps(
-            values,
-            allowed_mask=combustible,
-        )
+        # Do not synthesize model values for missing combustible cells. The
+        # coverage guard below reports excessive loss, while small native gaps
+        # remain transparent and auditable.
 
     if portrayal_enhancements and boundary_features:
         geometries = [
@@ -302,6 +312,7 @@ def publish_computed_raster(
         "class_labels": definition.get("class_labels", []),
         "legendMode": definition.get("legend_mode"),
         "resampling": definition.get("resampling", "nearest"),
+        "zero_class": definition.get("zero_class"),
         "statistic": definition.get("statistic"),
         "statistic_code": definition.get("statistic_code"),
         "spatial_resolution": definition.get("spatial_resolution"),
@@ -310,6 +321,8 @@ def publish_computed_raster(
     }
     with db.get_conn() as conn:
         with conn.cursor() as cursor:
+            asset_uri = f"file://{cog.as_posix()}"
+            asset_checksum = sha256_file(cog)
             cursor.execute(
                 """
                 INSERT INTO datasets (
@@ -347,7 +360,10 @@ def publish_computed_raster(
                     "east": east,
                     "north": north,
                     "time": valid_time,
-                    "time_step": definition.get("time_step_seconds", 3600),
+                    "time_step": definition.get(
+                        "dataset_time_step_seconds",
+                        definition.get("time_step_seconds", 10800),
+                    ),
                 },
             )
             cursor.execute(
@@ -394,8 +410,8 @@ def publish_computed_raster(
                     "dataset_id": dataset_id,
                     "variable": variable_key,
                     "time": valid_time,
-                    "uri": f"file://{cog.as_posix()}",
-                    "checksum": sha256_file(cog),
+                    "uri": asset_uri,
+                    "checksum": asset_checksum,
                     "model_run_time": model_run_time,
                     "lead_time": (
                         int((valid_time - model_run_time).total_seconds() // 3600)
@@ -403,6 +419,11 @@ def publish_computed_raster(
                         else None
                     ),
                 },
+            )
+            _synchronize_uri_checksum(
+                cursor,
+                uri=asset_uri,
+                checksum=asset_checksum,
             )
         conn.commit()
     return PublishedRisicoAsset(
@@ -423,6 +444,8 @@ def publish_risico_outputs(
     fuel_map_path: Path | None = None,
     water_mask_path: Path | None = None,
     portrayal_enhancements: bool = False,
+    variable_keys: set[str] | None = None,
+    valid_times: set[datetime] | None = None,
 ) -> tuple[PublishedRisicoAsset, ...]:
     assets: list[PublishedRisicoAsset] = []
     processing_version = (
@@ -437,6 +460,8 @@ def publish_risico_outputs(
             if not variables and len(source.data_vars) == 1:
                 variables = list(source.data_vars)
             for variable_key in variables:
+                if variable_keys is not None and variable_key not in variable_keys:
+                    continue
                 definition = OUTPUT_DEFINITIONS.get(variable_key)
                 if definition is None:
                     continue
@@ -448,6 +473,8 @@ def publish_risico_outputs(
                 )
                 for index, time_value in enumerate(times):
                     valid_time = _as_utc(time_value)
+                    if valid_times is not None and valid_time not in valid_times:
+                        continue
                     slice_data = array.isel(time=index).values if "time" in array.dims else array.values
                     stamp = valid_time.strftime("%Y%m%dT%H%M%SZ")
                     geotiff = netcdf_path.parent / "geotiff" / f"{variable_key}-{stamp}.tif"
@@ -483,9 +510,12 @@ def publish_risico_outputs(
                         "class_labels": definition.get("class_labels", []),
                         "legendMode": definition.get("legend_mode"),
                         "resampling": definition.get("resampling", "nearest"),
+                        "zero_class": definition.get("zero_class"),
                     }
                     with db.get_conn() as conn:
                         with conn.cursor() as cursor:
+                            asset_uri = f"file://{cog.as_posix()}"
+                            asset_checksum = sha256_file(cog)
                             cursor.execute(
                                 """
                                 INSERT INTO datasets (
@@ -497,9 +527,9 @@ def publish_risico_outputs(
                                     'forecast', 'raster', 'COG', 'EUPL-1.2', true,
                                     'public', %(base_url)s, %(notes)s,
                                     ST_MakeEnvelope(%(west)s, %(south)s, %(east)s, %(north)s, 4326),
-                                    %(time)s, %(time)s, 3600
+                                    %(time)s, %(time)s, 10800
                                 )
-                                ON CONFLICT (id) DO UPDATE SET
+                    ON CONFLICT (id) DO UPDATE SET
                                     name = EXCLUDED.name,
                                     provider = EXCLUDED.provider,
                                     category = EXCLUDED.category,
@@ -507,10 +537,11 @@ def publish_risico_outputs(
                                     format = EXCLUDED.format,
                                     access_type = EXCLUDED.access_type,
                                     notes = EXCLUDED.notes,
-                                    bbox = EXCLUDED.bbox,
-                                    min_time = LEAST(datasets.min_time, EXCLUDED.min_time),
-                                    max_time = GREATEST(datasets.max_time, EXCLUDED.max_time),
-                                    updated_at = now()
+                        bbox = EXCLUDED.bbox,
+                        min_time = LEAST(datasets.min_time, EXCLUDED.min_time),
+                        max_time = GREATEST(datasets.max_time, EXCLUDED.max_time),
+                        time_step_seconds = EXCLUDED.time_step_seconds,
+                        updated_at = now()
                                 """,
                                 {
                                     "id": dataset_id,
@@ -581,14 +612,19 @@ def publish_risico_outputs(
                                     "dataset_id": dataset_id,
                                     "variable": variable_key,
                                     "time": valid_time,
-                                    "uri": f"file://{cog.as_posix()}",
-                                    "checksum": sha256_file(cog),
+                                    "uri": asset_uri,
+                                    "checksum": asset_checksum,
                                     "run_time": run_time,
                                     "lead_time": max(
                                         0,
                                         int((valid_time - run_time).total_seconds() // 3600),
                                     ),
                                 },
+                            )
+                            _synchronize_uri_checksum(
+                                cursor,
+                                uri=asset_uri,
+                                checksum=asset_checksum,
                             )
                         conn.commit()
                     assets.append(
@@ -601,3 +637,57 @@ def publish_risico_outputs(
                         )
                     )
     return tuple(assets)
+
+def _synchronize_uri_checksum(cursor, *, uri: str, checksum: str) -> None:
+    """Keep every catalog alias of a physical COG on the same checksum."""
+    cursor.execute(
+        """
+        UPDATE dataset_assets
+        SET checksum = %(checksum)s
+        WHERE uri = %(uri)s
+          AND checksum IS DISTINCT FROM %(checksum)s
+        """,
+        {"uri": uri, "checksum": checksum},
+    )
+
+
+def synchronize_risico_catalog_checksums() -> dict[str, int]:
+    """Repair checksum metadata without changing published raster bytes."""
+    rows = db.fetch_all(
+        """
+        SELECT DISTINCT a.uri
+        FROM dataset_assets a
+        JOIN datasets d ON d.id = a.dataset_id
+        WHERE d.name ILIKE 'RISICO%%'
+          AND a.uri LIKE 'file://%%'
+        """
+    )
+    checked = 0
+    missing = 0
+    updated = 0
+    with db.get_conn() as conn:
+        with conn.cursor() as cursor:
+            for row in rows:
+                uri = row["uri"]
+                path = Path(uri.removeprefix("file://"))
+                if not path.is_file():
+                    missing += 1
+                    continue
+                checksum = sha256_file(path)
+                cursor.execute(
+                    """
+                    UPDATE dataset_assets
+                    SET checksum = %(checksum)s
+                    WHERE uri = %(uri)s
+                      AND checksum IS DISTINCT FROM %(checksum)s
+                    """,
+                    {"uri": uri, "checksum": checksum},
+                )
+                updated += cursor.rowcount
+                checked += 1
+        conn.commit()
+    return {
+        "checked_uris": checked,
+        "updated_rows": updated,
+        "missing_uris": missing,
+    }

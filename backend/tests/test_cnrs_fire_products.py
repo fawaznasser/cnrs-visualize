@@ -2,6 +2,7 @@ import numpy as np
 from affine import Affine
 
 from app.risico.derived_products import (
+    aggregate_daily_native_field,
     aggregate_daily_persistence,
     aggregate_governorates,
     calculate_fire_danger,
@@ -71,3 +72,21 @@ def test_daily_persistence_uses_documented_quarter_tail_mean():
     stack = np.arange(1, 9, dtype="float32").reshape(8, 1, 1)
     assert aggregate_daily_persistence(stack, lower_tail=False).item() == 7.5
     assert aggregate_daily_persistence(stack, lower_tail=True).item() == 1.5
+
+
+def test_daily_native_summaries_follow_documented_half_day_and_mean_methods():
+    stack = np.arange(1, 9, dtype="float32").reshape(8, 1, 1)
+
+    assert aggregate_daily_native_field(stack, select="driest-half").item() == 2.5
+    assert aggregate_daily_native_field(stack, select="highest-half").item() == 6.5
+    assert aggregate_daily_native_field(stack, select="mean").item() == 4.5
+
+
+def test_daily_native_summaries_require_complete_days_and_cells():
+    with np.testing.assert_raises_regex(ValueError, "exactly eight"):
+        aggregate_daily_native_field(
+            np.ones((7, 1, 1), dtype="float32"), select="mean"
+        )
+    stack = np.ones((8, 1, 1), dtype="float32")
+    stack[0, 0, 0] = np.nan
+    assert np.isnan(aggregate_daily_native_field(stack, select="mean").item())

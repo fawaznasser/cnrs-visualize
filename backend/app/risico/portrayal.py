@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 
 # DEWETRA-style fireline-intensity portrayal. TiTiler applies interval
 # colormaps after rescaling source values to the 0-255 display range.
@@ -96,11 +98,15 @@ def _scaled_interval_colormap(
     intervals = []
     for index, start in enumerate(class_breaks):
         end = class_breaks[index + 1] if index + 1 < len(class_breaks) else maximum
-        scaled_start = (start - minimum) / span * 255.0
+        # TiTiler rescales into uint8 before applying interval colormaps. Align
+        # every boundary to that truncated integer domain so an exact class
+        # break is assigned to the class beginning at that break, not the
+        # preceding class (notably 0 m/h must not render as provider NULL).
+        scaled_start = math.floor((start - minimum) / span * 255.0)
         scaled_end = (
             256.0
             if index + 1 == len(class_breaks)
-            else (end - minimum) / span * 255.0
+            else math.floor((end - minimum) / span * 255.0)
         )
         intervals.append([[scaled_start, scaled_end], colors[index]])
     return intervals
@@ -232,6 +238,13 @@ def fireline_intensity_style() -> dict:
         "class_labels": list(RISICO_FLI_CLASS_LABELS),
         "legend_mode": "risico-classified",
         "resampling": "nearest",
+        "zero_class": {
+            "value": 0,
+            "label": "Non-burnable land",
+            "operational_color": [0, 255, 255, 255],
+            "analytical_display": "transparent",
+            "water_and_unknown_display": "nodata",
+        },
     }
 
 

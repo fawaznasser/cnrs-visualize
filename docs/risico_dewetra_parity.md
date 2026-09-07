@@ -26,9 +26,13 @@ The generated model configuration selects its published `v2025` profile.
    heating value, and dead/live moisture.
 6. Native products remain separate: DFMC (`dffm`), ROS (`V`), FLI (`I`), and
    wind-topography effect (`W`).
-7. Daily persistence products use the documented quarter-tail method. DFMC uses
-   the mean at or below the pixel-wise 25th percentile; ROS, FLI, and W use the
-   mean at or above the pixel-wise 75th percentile.
+7. Native daily summaries use eight tri-hourly fields. DFFM P50 averages each
+   pixel's 12 driest hours, ROS P50 averages its 12 highest-danger hours, and
+   the MEAN variants average all 24 hours.
+8. Administrative AGGR products pool the eight tri-hourly zone-cell values.
+   P50, P75, and P90 average the highest 50%, 25%, and 10% respectively; MEAN
+   averages the complete pool. This is distinct from averaging percentile
+   cutoffs calculated independently for each frame.
 
 ## Inputs that are not authoritative yet
 

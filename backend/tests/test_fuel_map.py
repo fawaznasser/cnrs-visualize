@@ -61,6 +61,12 @@ def test_build_fuel_map_preserves_categories_and_applies_masks(tmp_path):
     manifest = json.loads(Path(report["manifest_path"]).read_text(encoding="utf-8"))
     assert manifest["unknown_source_classes"] == {"123": 1}
     assert manifest["applied_mask_cells"] == {"water": 1}
+    audit = {item["source_class"]: item for item in manifest["source_class_audit"]}
+    assert audit[10]["disposition"] == "combustible"
+    assert audit[50]["disposition"] == "explicit_non_fuel"
+    assert audit[50]["rendered_zero_cells"] == 1
+    assert audit[123]["disposition"] == "unknown"
+    assert audit[123]["unknown_cells"] == 1
     assert manifest["model_ready"] is False
 
 
